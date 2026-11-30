@@ -1,10 +1,13 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type Component } from 'vue';
 import { setImmediate } from 'node:timers';
+import QRCode from 'qrcode';
 import { api, type AccountInfo, type ModuleConfigItem, type BoyaCourse } from '@/api/client';
 import CampusView from '@/views/CampusView.vue';
 import SettingsView from '@/views/SettingsView.vue';
 import ActivityView from '@/views/ActivityView.vue';
+
+vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn() } }));
 
 vi.mock('@/api/client', async (original) => {
   const actual = await original<typeof import('@/api/client')>();
@@ -12,7 +15,7 @@ vi.mock('@/api/client', async (original) => {
     account: { get: vi.fn(), update: vi.fn(), login: vi.fn(), submitCaptcha: vi.fn() },
     network: { get: vi.fn(), set: vi.fn() },
     modules: { list: vi.fn(), update: vi.fn() },
-    classroom: { courses: vi.fn(), signin: vi.fn() },
+    classroom: { courses: vi.fn(), signinQr: vi.fn(), scanAuthStart: vi.fn(), scanAuthPoll: vi.fn(), scanSign: vi.fn() },
     boya: { courses: vi.fn(), drop: vi.fn(), select: vi.fn(), sign: vi.fn(), reserve: vi.fn(), cancelReservation: vi.fn() },
     ygdk: { overview: vi.fn() },
     td: { overview: vi.fn(), sync: vi.fn() },
@@ -23,7 +26,7 @@ vi.mock('@/api/client', async (original) => {
 });
 
 const modules: ModuleConfigItem[] = [
-  { module: 'classroom', enabled: false, config_json: { auto_sign: true, signin_offset_minutes: -5 }, health_status: 'unknown', last_error: null, last_checked_at: null },
+  { module: 'classroom', enabled: false, config_json: {}, health_status: 'unknown', last_error: null, last_checked_at: null },
   { module: 'boya', enabled: false, config_json: { auto_sign: true }, health_status: 'unknown', last_error: null, last_checked_at: null },
   { module: 'ygdk', enabled: false, config_json: { reminder_time: '18:00' }, health_status: 'unknown', last_error: null, last_checked_at: null },
   { module: 'td', enabled: false, config_json: { term_target: 32 }, health_status: 'unknown', last_error: null, last_checked_at: null },
@@ -47,6 +50,11 @@ beforeEach(() => {
   vi.mocked(api.network.get).mockResolvedValue({ network_mode: 'webvpn' });
   vi.mocked(api.modules.list).mockResolvedValue(structuredClone(modules));
   vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [] });
+  vi.mocked(api.classroom.signinQr).mockResolvedValue({ qr_url: 'http://iclass.buaa.edu.cn:8081/eschool/app/course/stu_scan_sign.action?courseSchedId=one&timestamp=1796005775672', timestamp: 1796005775672 });
+  vi.mocked(api.classroom.scanAuthStart).mockResolvedValue({ key: 'k-1', qr_png: 'bW9jay1xcg==' });
+  vi.mocked(api.classroom.scanAuthPoll).mockResolvedValue({ status: 'QRCODE_SCAN_NEVER', auth_code: null });
+  vi.mocked(api.classroom.scanSign).mockResolvedValue({ ok: true, already_signed: false, message: '课堂签到成功' });
+  vi.mocked(QRCode.toDataURL as unknown as (text: string, options?: object) => Promise<string>).mockResolvedValue('data:image/png;base64,mock-qr');
   vi.mocked(api.boya.courses).mockResolvedValue({ courses: [], statistics: {} });
   vi.mocked(api.ygdk.overview).mockResolvedValue({ synced: false, synced_at: null, overview: null });
   vi.mocked(api.td.overview).mockResolvedValue({ synced: false, synced_at: null, overview: null });
@@ -182,7 +190,7 @@ describe('校园事务', () => {
   it('业务开关提交业务配置并自动获取最新状态', async () => {
     const { element } = render(CampusView); await flush();
     element.querySelector<HTMLButtonElement>('[aria-label="启用课堂签到"]')!.click(); await flush();
-    expect(api.modules.update).toHaveBeenCalledWith('classroom', { enabled: true, config_json: { auto_sign: true, signin_offset_minutes: -5 } });
+    expect(api.modules.update).toHaveBeenCalledWith('classroom', { enabled: true, config_json: {} });
     expect(api.modules.list).toHaveBeenCalledTimes(2);
   });
   it('每十秒显示最新的课堂签到状态', async () => {
@@ -192,6 +200,47 @@ describe('校园事务', () => {
     await vi.advanceTimersByTimeAsync(10000); await flush();
     expect(element.textContent).toContain('高等数学'); expect(element.textContent).toContain('已签到');
     expect([...element.querySelectorAll('button')].some(button => button.textContent === '签到')).toBe(false);
+  });
+  it('未签到课程默认打开自动刷新的课程码，可切换为授权自动签到', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [{ course_sched_id: 'one', course_name: '高等数学', class_begin_time: '10:00', class_end_time: '11:40', signed: false }] });
+    const { element } = render(CampusView); await flush();
+    const button = [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '扫码签到')!;
+    button.click(); await flush();
+    expect(api.classroom.signinQr).toHaveBeenCalledWith('one');
+    expect(QRCode.toDataURL).toHaveBeenCalledWith(expect.stringContaining('courseSchedId=one'), expect.objectContaining({ width: 220 }));
+    expect(element.querySelector<HTMLImageElement>('img[alt="课堂签到二维码"]')!.src).toContain('data:image/png;base64,mock-qr');
+    expect(element.textContent).toContain('智慧北航');
+    expect(button.textContent).toBe('收起二维码');
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    expect(api.classroom.signinQr).toHaveBeenCalledTimes(2);
+    [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '改用授权自动签到')!.click(); await flush();
+    expect(api.classroom.scanAuthStart).toHaveBeenCalledOnce();
+    expect(element.querySelector<HTMLImageElement>('img[alt="企业微信授权二维码"]')!.src).toContain('data:image/png;base64,bW9jay1xcg==');
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    expect(api.classroom.scanAuthPoll).toHaveBeenCalledWith('k-1', undefined);
+    button.click(); await flush();
+    expect(element.querySelector('img[alt="企业微信授权二维码"]')).toBeNull();
+  });
+  it('扫码授权确认后程序自动提交签到', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [{ course_sched_id: 'one', course_name: '高等数学', class_begin_time: '10:00', class_end_time: '11:40', signed: false }] });
+    const { element } = render(CampusView); await flush();
+    [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '扫码签到')!.click(); await flush();
+    [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '改用授权自动签到')!.click(); await flush();
+    vi.mocked(api.classroom.scanAuthPoll).mockResolvedValue({ status: 'QRCODE_SCAN_SUCC', auth_code: 'code-1' });
+    await vi.advanceTimersByTimeAsync(2000); await flush();
+    expect(api.classroom.scanSign).toHaveBeenCalledWith('one', 'code-1');
+    expect(element.textContent).toContain('课堂签到成功');
+  });
+  it('已签到课程仍可打开扫码二维码且状态刷新后保留', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [{ course_sched_id: 'one', course_name: '高等数学', class_begin_time: '10:00', class_end_time: '11:40', signed: true }] });
+    const { element } = render(CampusView); await flush();
+    expect(element.textContent).toContain('已签到');
+    const button = [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '扫码签到')!;
+    button.click(); await flush();
+    expect(api.classroom.signinQr).toHaveBeenCalledWith('one');
+    expect(element.querySelector('img[alt="课堂签到二维码"]')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(10000); await flush();
+    expect(element.querySelector('img[alt="课堂签到二维码"]')).not.toBeNull();
   });
   it('切换回来立即更新，页面卸载后停止获取数据', async () => {
     const { dispose } = render(CampusView); await flush();
@@ -239,7 +288,7 @@ describe('设置', () => {
 
 it('执行记录显示任务结果与通知状态', async () => {
   vi.mocked(api.tasks.schedules).mockResolvedValue([]);
-  vi.mocked(api.tasks.executions).mockResolvedValue([{ id: 1, module: 'classroom', task_type: 'classroom.auto_signin', status: 'succeeded', scheduled_for: '2026-11-16T02:00:00Z', result_summary: '高等数学签到成功' }]);
+  vi.mocked(api.tasks.executions).mockResolvedValue([{ id: 1, module: 'classroom', task_type: 'classroom.sync_today', status: 'succeeded', scheduled_for: '2026-11-16T02:00:00Z', result_summary: '高等数学签到成功' }]);
   vi.mocked(api.notifications.events).mockResolvedValue([]);
   const { element } = render(ActivityView); await flush();
   expect(element.textContent).toContain('高等数学签到成功');

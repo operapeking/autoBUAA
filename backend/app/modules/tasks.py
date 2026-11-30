@@ -9,7 +9,6 @@ from app.buaa.boya import (
     resolve_semester_window,
     resolve_sign_coordinates,
 )
-from app.buaa.classroom import ClassroomClient
 from app.buaa.exceptions import (
     BuaaError,
     BusinessTerminalError,
@@ -19,7 +18,7 @@ from app.buaa.exceptions import (
 from app.buaa.sso import BuaaSessionManager
 from app.core.network import read_network_mode
 from app.core.time import UTC_TZ
-from app.db.models import BoyaCourseCache, ClassroomCourseCache, NotificationEvent
+from app.db.models import BoyaCourseCache, NotificationEvent
 from app.framework.tasks import (
     PendingNotification,
     TaskContext,
@@ -31,9 +30,7 @@ from app.notifications.service import expire_events
 from pydantic import BaseModel, Field
 
 from .services import (
-    classroom_signin_bounds,
     mark_module_error,
-    parse_classroom_dt,
     sync_boya_all,
     sync_classroom_today,
     sync_td_progress,
@@ -57,12 +54,6 @@ BOYA_RETRY_LATER_WORDS = (
 
 class EmptyParams(BaseModel):
     pass
-
-
-class ClassroomSigninParams(BaseModel):
-    course_sched_id: str = Field(..., min_length=1, description="课程安排 ID")
-    course_name: str = Field(default="", description="课程名称")
-    course_date: str = Field(default="", description="课程日期 YYYYMMDD")
 
 
 class BoyaCourseActionParams(BaseModel):
@@ -149,151 +140,8 @@ def _sync_handler(
     return handler
 
 
-def _record_classroom_signin(
-    ctx: TaskContext, course_sched_id: str, date_str: str
-) -> None:
-    with ctx.db_session_factory() as session:
-        course = (
-            session.query(ClassroomCourseCache)
-            .filter_by(course_date=date_str, course_sched_id=course_sched_id)
-            .first()
-        )
-        if course:
-            course.sign_status = 1
-        expire_events(
-            session.query(NotificationEvent).filter_by(
-                event_key=f"classroom:reminder:{course_sched_id}:{date_str}",
-                status="pending",
-            )
-        )
-        session.commit()
-
-
 def register_all_tasks(registry: TaskRegistry, session_mgr: BuaaSessionManager) -> None:
     """Register all BUAA business tasks at application startup."""
-
-    async def handle_classroom_signin(
-        ctx: TaskContext, params: ClassroomSigninParams
-    ) -> TaskResult:
-        client = ClassroomClient(session_mgr, read_network_mode(ctx.db_session_factory))
-        date_str = params.course_date or ctx.clock.now_shanghai().strftime("%Y%m%d")
-        course_name = params.course_name or params.course_sched_id
-        signed_key = f"classroom:signed:{params.course_sched_id}:{date_str}"
-
-        with ctx.db_session_factory() as session:
-            cached = (
-                session.query(ClassroomCourseCache)
-                .filter_by(course_date=date_str, course_sched_id=params.course_sched_id)
-                .first()
-            )
-            begin_sh = (
-                parse_classroom_dt(cached.class_begin_time, date_str)
-                if cached
-                else None
-            )
-            end_sh = (
-                parse_classroom_dt(cached.class_end_time, date_str) if cached else None
-            )
-        if not begin_sh or not end_sh:
-            return TaskResult(
-                status="failed", summary="课程缺少有效上课时间", complete_window=True
-            )
-        now_sh = ctx.clock.now_shanghai()
-        earliest_sh, latest_sh = classroom_signin_bounds(begin_sh, end_sh)
-        if now_sh < earliest_sh:
-            return TaskResult(
-                status="waiting",
-                summary=f"签到时间未到（{earliest_sh:%H:%M} 开始）",
-                wait_reason="before_classroom_signin_window",
-                resume_at=earliest_sh.astimezone(UTC_TZ),
-            )
-        if now_sh >= latest_sh:
-            return TaskResult(
-                status="failed",
-                summary=f"已超过签到截止时间（{latest_sh:%H:%M}）",
-                error_message="after_classroom_signin_window",
-                complete_window=True,
-            )
-
-        if ctx.stage == CONFIRM_STAGE:
-            try:
-                courses = await client.get_today_courses(date_str)
-            except BuaaError as exc:
-                return TaskResult(
-                    status="pending_confirm",
-                    summary=f"确认签到状态失败，等待重试: {exc}",
-                    wait_reason=str(exc),
-                    next_stage=CONFIRM_STAGE,
-                )
-            found = next(
-                (c for c in courses if c.course_sched_id == params.course_sched_id),
-                None,
-            )
-            if found and found.signed:
-                _record_classroom_signin(ctx, params.course_sched_id, date_str)
-                return TaskResult(
-                    status="succeeded",
-                    summary=f"课堂签到成功: {found.course_name}（平台已确认）",
-                    complete_window=True,
-                    events=[
-                        _success_event(
-                            signed_key,
-                            f"课堂签到成功: {found.course_name}",
-                            found.course_name,
-                            summary="平台记录已确认签到",
-                        )
-                    ],
-                )
-
-        try:
-            res = await client.sign_in(params.course_sched_id, date_str)
-        except OutcomeUnknownError as exc:
-            return _unknown_outcome(
-                ctx,
-                exc,
-                f"classroom:unknown:{ctx.execution_id}",
-                f"课堂签到结果待确认: {params.course_name}",
-                params.course_name,
-            )
-        except CaptchaRequiredError as exc:
-            return _captcha_wait(ctx, exc)
-        except BusinessTerminalError as exc:
-            return TaskResult(
-                status="failed",
-                summary=str(exc),
-                error_message=str(exc),
-                complete_window=True,
-            )
-        except BuaaError as exc:
-            return TaskResult(
-                status="failed",
-                summary=f"课堂签到失败: {exc}",
-                error_message=str(exc),
-                retryable=True,
-            )
-        if not res.success:
-            return TaskResult(
-                status="waiting",
-                summary=res.message,
-                wait_reason="等待平台签到开放",
-                resume_at=ctx.clock.now_utc() + timedelta(seconds=30),
-            )
-        _record_classroom_signin(ctx, params.course_sched_id, date_str)
-        return TaskResult(
-            status="succeeded",
-            summary=f"{'此前已签到' if res.already_signed else '课堂签到成功'}: {course_name}",
-            complete_window=True,
-            events=[]
-            if res.already_signed
-            else [
-                _success_event(
-                    signed_key,
-                    f"课堂签到成功: {course_name}",
-                    course_name,
-                    summary=res.message,
-                )
-            ],
-        )
 
     async def handle_boya_select(
         ctx: TaskContext, params: BoyaCourseActionParams
@@ -567,15 +415,7 @@ def register_all_tasks(registry: TaskRegistry, session_mgr: BuaaSessionManager) 
             handle_classroom_sync,
             "classroom",
             "课堂课表刷新与签到发现",
-            "查询当日课堂安排，生成开课前 5 分钟（可配置，限课前 5 分钟至上课后 30 分钟内）的自动签到任务与提前提醒",
-        ),
-        (
-            "classroom.auto_signin",
-            ClassroomSigninParams,
-            handle_classroom_signin,
-            "classroom",
-            "课堂自动签到",
-            "在课程签到时间窗口内轮询课程状态并自动完成课堂签到",
+            "查询当日课堂安排并生成课前签到提醒",
         ),
         (
             "ygdk.sync_overview",

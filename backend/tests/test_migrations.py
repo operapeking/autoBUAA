@@ -54,7 +54,7 @@ def test_legacy_state_is_consolidated(tmp_path: Path) -> None:
                 "SELECT config_json FROM module_configs WHERE module = 'classroom'"
             ).fetchone()[0]
         )
-        assert config == {"auto_sign": True, "signin_offset_minutes": -5}
+        assert config == {}
         assert db.execute(
             "SELECT advance_minutes FROM notification_rules WHERE module = 'boya'"
         ).fetchone() == (5,)

@@ -8,12 +8,8 @@ from app.container import AppContainer
 from app.core.network import read_network_mode
 from app.core.time import format_shanghai_iso
 from app.db.models import ClassroomCourseCache
-from app.modules.services import (
-    classroom_signin_bounds,
-    parse_classroom_dt,
-    sync_classroom_today,
-)
-from fastapi import APIRouter, Depends, HTTPException, status
+from app.modules.services import sync_classroom_today
+from fastapi import APIRouter, Body, Depends
 
 router = APIRouter(prefix="/classroom", tags=["classroom"])
 
@@ -64,9 +60,49 @@ async def sync_courses(
     return {"ok": True, "count": len(courses)}
 
 
-@router.post("/signin/{course_sched_id}")
-async def manual_signin(
+@router.get("/signin-qr/{course_sched_id}")
+async def signin_qr(
     course_sched_id: str, container: AppContainer = Depends(require_admin)
+) -> dict[str, Any]:
+    client = ClassroomClient(
+        container.session_mgr, read_network_mode(container.session_factory)
+    )
+    with upstream_errors():
+        qr = await client.get_sign_qr(course_sched_id)
+    return {"qr_url": qr.qr_url, "timestamp": qr.timestamp}
+
+
+@router.post("/scan-auth")
+async def scan_auth_start(
+    container: AppContainer = Depends(require_admin),
+) -> dict[str, Any]:
+    client = ClassroomClient(
+        container.session_mgr, read_network_mode(container.session_factory)
+    )
+    with upstream_errors():
+        session = await client.start_scan_auth()
+    return {"key": session.key, "qr_png": session.qr_png_base64}
+
+
+@router.get("/scan-auth/{key}")
+async def scan_auth_poll(
+    key: str,
+    last_status: str | None = None,
+    container: AppContainer = Depends(require_admin),
+) -> dict[str, Any]:
+    client = ClassroomClient(
+        container.session_mgr, read_network_mode(container.session_factory)
+    )
+    with upstream_errors():
+        result = await client.poll_scan_auth(key, last_status)
+    return {"status": result.status, "auth_code": result.auth_code}
+
+
+@router.post("/scan-sign/{course_sched_id}")
+async def scan_sign(
+    course_sched_id: str,
+    code: str = Body(..., embed=True),
+    container: AppContainer = Depends(require_admin),
 ) -> dict[str, Any]:
     client = ClassroomClient(
         container.session_mgr, read_network_mode(container.session_factory)
@@ -74,29 +110,7 @@ async def manual_signin(
     date_str = container.clock.now_shanghai().strftime("%Y%m%d")
     async with container.scheduler.module_lock("classroom"):
         with upstream_errors():
-            courses = await client.get_today_courses(date_str)
-            course = next(
-                (c for c in courses if c.course_sched_id == course_sched_id), None
-            )
-            if course is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "今日课程不存在")
-            if not course.signed:
-                begin = parse_classroom_dt(course.class_begin_time, date_str)
-                end = parse_classroom_dt(course.class_end_time, date_str)
-                earliest, latest = (
-                    classroom_signin_bounds(begin, end)
-                    if begin and end
-                    else (None, None)
-                )
-                if (
-                    not earliest
-                    or not latest
-                    or not (earliest <= container.clock.now_shanghai() < latest)
-                ):
-                    raise HTTPException(
-                        status.HTTP_400_BAD_REQUEST, "当前时间不在课程签到窗口内"
-                    )
-            res = await client.sign_in(course_sched_id, date_str)
+            res = await client.scan_sign(course_sched_id, code, date_str)
             await _sync(container)
     return {
         "ok": res.success,

@@ -207,24 +207,6 @@ def _reminder_advance(
     return timedelta(minutes=max(0, rule.advance_minutes) if rule else default)
 
 
-def classroom_signin_bounds(
-    begin_sh: datetime, end_sh: datetime
-) -> tuple[datetime, datetime]:
-    """Hard sign-in bounds: [begin - 5m, min(begin + 30m, end)], per iClass server window."""
-    return begin_sh - timedelta(minutes=5), min(
-        begin_sh + timedelta(minutes=30), end_sh
-    )
-
-
-def compute_classroom_signin_window(
-    begin_sh: datetime, end_sh: datetime, offset_minutes: int
-) -> tuple[datetime, datetime] | None:
-    """Sign-in window starting at begin + offset, clamped to the platform bounds."""
-    earliest_sh, latest_sh = classroom_signin_bounds(begin_sh, end_sh)
-    start_sh = max(earliest_sh, begin_sh + timedelta(minutes=offset_minutes))
-    return (start_sh, latest_sh) if start_sh < latest_sh else None
-
-
 def parse_classroom_dt(value: str, date_str: str) -> datetime | None:
     text = (value or "").strip()
     if not text:
@@ -258,8 +240,6 @@ async def sync_classroom_today(
         network_mode = get_network_mode(session)
         mod = session.get(ModuleConfig, "classroom")
         enabled = mod.enabled
-        auto_sign = mod.config_json.get("auto_sign", True)
-        offset_minutes = int(mod.config_json.get("signin_offset_minutes", -5))
 
     courses = await ClassroomClient(session_mgr, network_mode).get_today_courses(
         date_str
@@ -286,11 +266,6 @@ async def sync_classroom_today(
             end_sh = parse_classroom_dt(c.class_end_time, date_str)
             if not begin_sh or not end_sh:
                 continue
-            window_key = f"classroom:signin:{date_str}:{c.course_sched_id}"
-            if refresh.window_completed(
-                window_key, classroom_signin_bounds(begin_sh, end_sh)[1]
-            ):
-                c.sign_status = cached.sign_status = 1
             if not enabled or c.signed:
                 continue
             if now_sh < end_sh:
@@ -304,20 +279,6 @@ async def sync_classroom_today(
                     },
                     send_at=(begin_sh - advance).astimezone(UTC_TZ),
                     expires_at=end_sh.astimezone(UTC_TZ),
-                )
-            window = compute_classroom_signin_window(begin_sh, end_sh, offset_minutes)
-            if auto_sign and window and now_sh < window[1]:
-                refresh.plan_window(
-                    name=f"课堂签到: {c.course_name}",
-                    task_type="classroom.auto_signin",
-                    business_key=window_key,
-                    parameters={
-                        "course_sched_id": c.course_sched_id,
-                        "course_name": c.course_name,
-                        "course_date": date_str,
-                    },
-                    start=window[0],
-                    end=window[1],
                 )
         refresh.finish()
         set_module_health(session, "classroom", now_utc)

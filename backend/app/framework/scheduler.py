@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 QUERY_RETRY_DELAYS = (5, 15, 45)
 ACTIVE_STATUSES = ("pending", "running", "waiting", "pending_confirm")
 TERMINAL_STATUSES = {"succeeded", "failed", "expired", "skipped", "cancelled"}
-AUTO_SIGN_TASKS = {"classroom.auto_signin", "boya.auto_signin", "boya.auto_signout"}
+AUTO_SIGN_TASKS = {"boya.auto_signin", "boya.auto_signout"}
 EXPIRED_SUMMARY = "已超过任务有效时间"
 
 MODULE_NAMES = {

@@ -6,8 +6,7 @@ class ModuleSettings(BaseModel):
 
 
 class ClassroomSettings(ModuleSettings):
-    auto_sign: bool = True
-    signin_offset_minutes: int = Field(default=-5, ge=-5, le=29)
+    pass
 
 
 class BoyaSettings(ModuleSettings):

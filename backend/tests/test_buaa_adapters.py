@@ -14,8 +14,11 @@ from app.buaa.boya import (
     parse_course,
     parse_statistics,
 )
-from app.buaa.classroom import parse_today_courses
-from app.buaa.exceptions import BuaaError, CaptchaRequiredError
+from app.buaa.classroom import (
+    SIGNIN_TIMESTAMP_VPN_URL,
+    parse_today_courses,
+)
+from app.buaa.exceptions import BuaaError, BusinessTerminalError, CaptchaRequiredError
 from app.buaa.sso import encrypt_sangfor_password
 from app.buaa.webvpn import (
     from_sangfor_webvpn_url,
@@ -140,16 +143,24 @@ def test_classroom_parse_empty_and_courses() -> None:
             "STATUS": "0",
             "result": [
                 {
-                    "id": "sched-1",
+                    "id": "legacy-1",
+                    "courseSchedId": "sched-1",
                     "courseName": "高等数学",
                     "classBeginTime": "2026-11-15 10:00:00",
                     "classEndTime": "2026-11-15 11:40:00",
                     "signStatus": 0,
-                }
+                },
+                {
+                    "id": "sched-2",
+                    "courseName": "线性代数",
+                    "classBeginTime": "2026-11-15 14:00:00",
+                    "classEndTime": "2026-11-15 15:40:00",
+                    "signStatus": 0,
+                },
             ],
         }
     )
-    assert len(courses) == 1
+    assert [course.course_sched_id for course in courses] == ["sched-1", "sched-2"]
     assert courses[0].signed is False
 
 
@@ -289,108 +300,6 @@ async def test_sso_captcha_resubmission_reuses_issued_challenge(
         network_mode=network_mode, captcha_code="code1"
     )
     assert info["name"] == "张三"
-
-
-async def test_classroom_timeout_enters_pending_confirm_and_recovers(
-    tmp_path: Path,
-) -> None:
-    sign_state = {"signed": False, "timeout_next": True}
-
-    def iclass_handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if "jumpMyCenter" in url:
-            return httpx.Response(
-                302,
-                headers={
-                    "location": "https://iclass.buaa.edu.cn:8347/index?loginName=23000001"
-                },
-            )
-        if "login.action" in url:
-            return httpx.Response(
-                200, json={"STATUS": "0", "result": {"id": "u1", "sessionId": "s1"}}
-            )
-        if "get_stu_course_sched.action" in url:
-            return httpx.Response(
-                200,
-                json={
-                    "STATUS": "0",
-                    "result": [
-                        {
-                            "id": "cs-100",
-                            "courseName": "计算机组成",
-                            "classBeginTime": "2026-11-15 10:00:00",
-                            "classEndTime": "2026-11-15 11:40:00",
-                            "signStatus": 1 if sign_state["signed"] else 0,
-                        }
-                    ],
-                },
-            )
-        if "stu_auto_sign.action" in url:
-            if sign_state["timeout_next"]:
-                sign_state["timeout_next"] = False
-                sign_state["signed"] = (
-                    True  # Server processed it, but response timed out!
-                )
-                raise httpx.ReadTimeout("upstream timeout")
-            return httpx.Response(
-                200, json={"STATUS": "0", "result": {"stuSignStatus": 1}}
-            )
-        return httpx.Response(200, text="ok")
-
-    # 09:56 is inside the sign-in window [09:55, 10:30] for the 10:00 class
-    now_sh = datetime(2026, 11, 15, 9, 56, 0, tzinfo=SHANGHAI_TZ)
-    clock = Clock(now_sh.astimezone(UTC_TZ))
-    container = AppContainer(
-        settings=Settings(
-            data_dir=tmp_path / "data", frontend_dist_dir=tmp_path / "no_dist"
-        ),
-        clock=clock,
-        buaa_transport=httpx.MockTransport(iclass_handler),
-        run_migrations=True,
-    )
-    with container.session_factory() as session:
-        acc = session.query(CampusAccount).first()
-        assert acc is not None
-        acc.student_id = "23000001"
-        acc.encrypted_password = container.cipher.encrypt("pw123456")
-        mod = session.get(ModuleConfig, "classroom")
-        assert mod is not None
-        mod.enabled = True
-        set_network_mode(session, "direct")
-        session.commit()
-
-    await sync_classroom_today(
-        container.session_factory, container.session_mgr, container.registry, clock
-    )
-
-    # First scheduler tick -> triggers window signin -> hits timeout -> pending_confirm
-    await container.scheduler.tick(wait_for_completion=True)
-    with container.session_factory() as session:
-        ex = (
-            session.query(TaskExecution)
-            .filter_by(task_type="classroom.auto_signin")
-            .first()
-        )
-        assert ex is not None
-        assert ex.status == "pending_confirm"
-
-    # Advance 10s -> scheduler re-checks platform state and confirms signStatus == 1!
-    clock.advance(10)
-    await container.scheduler.tick(wait_for_completion=True)
-    with container.session_factory() as session:
-        ex = (
-            session.query(TaskExecution)
-            .filter_by(task_type="classroom.auto_signin")
-            .first()
-        )
-        sched = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261115:cs-100")
-            .one()
-        )
-        assert ex is not None and ex.status == "succeeded"
-        assert "确认" in (ex.result_summary or "")
-        assert sched.status == "completed"
 
 
 async def test_ygdk_oauth_http_error_and_sso_refresh(tmp_path: Path) -> None:
@@ -678,192 +587,23 @@ async def test_boya_sync_schedules_sign_windows_and_reminders(tmp_path: Path) ->
         )
 
 
-async def test_classroom_signin_offset_and_window_bounds(tmp_path: Path) -> None:
-    def iclass_handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if "jumpMyCenter" in url:
-            return httpx.Response(
-                302,
-                headers={
-                    "location": "https://iclass.buaa.edu.cn:8347/index?loginName=23000001"
-                },
-            )
-        if "login.action" in url:
-            return httpx.Response(
-                200, json={"STATUS": "0", "result": {"id": "u1", "sessionId": "s1"}}
-            )
-        if "get_stu_course_sched.action" in url:
-            return httpx.Response(
-                200,
-                json={
-                    "STATUS": "0",
-                    "result": [
-                        {
-                            "id": "cs-200",
-                            "courseName": "高等数学",
-                            "classBeginTime": "2026-11-15 10:00:00",
-                            "classEndTime": "2026-11-15 11:40:00",
-                            "signStatus": 0,
-                        }
-                    ],
-                },
-            )
-        if "stu_auto_sign.action" in url:
-            return httpx.Response(
-                200, json={"STATUS": "0", "result": {"stuSignStatus": 1}}
-            )
-        return httpx.Response(200, text="ok")
-
-    now_sh = datetime(2026, 11, 15, 9, 40, 0, tzinfo=SHANGHAI_TZ)
-    clock = Clock(now_sh.astimezone(UTC_TZ))
-    container = AppContainer(
-        settings=Settings(
-            data_dir=tmp_path / "data", frontend_dist_dir=tmp_path / "no_dist"
-        ),
-        clock=clock,
-        buaa_transport=httpx.MockTransport(iclass_handler),
-        run_migrations=True,
-    )
-    with container.session_factory() as session:
-        acc = session.query(CampusAccount).first()
-        assert acc is not None
-        acc.student_id = "23000001"
-        acc.encrypted_password = container.cipher.encrypt("pw123456")
-        mod = session.get(ModuleConfig, "classroom")
-        assert mod is not None
-        mod.enabled = True
-        assert mod.config_json["signin_offset_minutes"] == -5
-        set_network_mode(session, "direct")
-        session.commit()
-
-    # 1. Default -5 -> [09:55:00, 10:30:00]
-    await sync_classroom_today(
-        container.session_factory, container.session_mgr, container.registry, clock
-    )
-    with container.session_factory() as session:
-        sched = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261115:cs-200")
-            .one()
-        )
-        assert sched.trigger_config_json["start_at"] == "2026-11-15 09:55:00"
-        assert sched.trigger_config_json["end_at"] == "2026-11-15 10:30:00"
-
-        # 2. Offset -15 -> clamped to -5 min (09:55:00)
-        mod = session.get(ModuleConfig, "classroom")
-        assert mod is not None
-        mod.config_json = {"signin_offset_minutes": -15, "poll_interval_seconds": 30}
-        session.commit()
-
-    await sync_classroom_today(
-        container.session_factory, container.session_mgr, container.registry, clock
-    )
-    with container.session_factory() as session:
-        sched = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261115:cs-200")
-            .one()
-        )
-        assert sched.trigger_config_json["start_at"] == "2026-11-15 09:55:00"
-        assert sched.trigger_config_json["end_at"] == "2026-11-15 10:30:00"
-
-        # 3. Positive offset +5 -> 10:05:00 .. 10:30:00
-        mod = session.get(ModuleConfig, "classroom")
-        assert mod is not None
-        mod.config_json = {"signin_offset_minutes": 5, "poll_interval_seconds": 30}
-        session.commit()
-
-    await sync_classroom_today(
-        container.session_factory, container.session_mgr, container.registry, clock
-    )
-    with container.session_factory() as session:
-        sched = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261115:cs-200")
-            .one()
-        )
-        assert sched.trigger_config_json["start_at"] == "2026-11-15 10:05:00"
-        assert sched.trigger_config_json["end_at"] == "2026-11-15 10:30:00"
-
-        # Verify sync_classroom_today kept classroom:sync_today at 3600s
-        sync_sched = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:sync_today")
-            .one()
-        )
-        assert sync_sched.trigger_config_json["interval_seconds"] == 3600
-
-        # 4. Guardrail in handle_classroom_signin prevents running outside [begin - 5m, min(begin + 30m, end))
-        from app.framework.tasks import create_schedule
-
-        manual_sched = create_schedule(
-            session,
-            container.registry,
-            name="Early Signin Check",
-            task_type="classroom.auto_signin",
-            parameters={
-                "course_sched_id": "cs-200",
-                "course_name": "高等数学",
-                "course_date": "20261115",
-            },
-            trigger_type="once",
-            trigger_config={
-                "run_at": "2026-11-15 09:40:00",
-                "expires_at": "2026-11-15 12:00:00",
-            },
-            clock=clock,
-        )
-        session.commit()
-        manual_sched_id = manual_sched.id
-
-    # At 09:40 -> before 09:55 -> waiting until 09:55
-    await container.scheduler.tick(wait_for_completion=True)
-    with container.session_factory() as session:
-        ex = session.query(TaskExecution).filter_by(schedule_id=manual_sched_id).one()
-        assert ex.status == "waiting"
-        assert ex.wait_reason == "before_classroom_signin_window"
-
-    # At 10:31 -> at begin + 30m -> failed terminal
-    clock.set(datetime(2026, 11, 15, 10, 31, 0, tzinfo=SHANGHAI_TZ).astimezone(UTC_TZ))
-    await container.scheduler.tick(wait_for_completion=True)
-    with container.session_factory() as session:
-        ex = session.query(TaskExecution).filter_by(schedule_id=manual_sched_id).one()
-        assert ex.status == "failed"
-        assert ex.error_message == "after_classroom_signin_window"
-
-
-async def test_classroom_sign_in_posts_stu_auto_sign_form(tmp_path: Path) -> None:
+async def test_classroom_sign_qr_uses_platform_timestamp_and_network_route(
+    tmp_path: Path,
+) -> None:
     from app.buaa.classroom import ClassroomClient
 
-    captured: dict = {}
+    captured: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        assert "get_timestamp" not in url
-        if "get_stu_course_sched.action" in url:
-            return httpx.Response(
-                200,
-                json={
-                    "STATUS": "0",
-                    "result": [
-                        {
-                            "id": "cs-300",
-                            "courseName": "概率论",
-                            "classBeginTime": "2026-11-15 10:00:00",
-                            "classEndTime": "2026-11-15 11:40:00",
-                            "signStatus": 0,
-                        }
-                    ],
-                },
-            )
-        if "stu_auto_sign.action" in url:
-            captured["url"] = url
-            captured["form"] = parse_qs(request.content.decode("utf-8"))
-            captured["session_id"] = request.headers.get("sessionId")
-            captured["content_type"] = request.headers.get("content-type")
-            return httpx.Response(
-                200, json={"STATUS": "0", "result": {"stuSignStatus": 1}}
-            )
+        if "get_timestamp.action" in url:
+            if request.url.host == "d.buaa.edu.cn":
+                captured["webvpn"] = url
+                payload = {"STATUS": "0", "result": {"timestamp": 1796005775672}}
+            else:
+                captured["direct"] = url
+                payload = {"STATUS": "0", "timestamp": 1796005775672}
+            return httpx.Response(200, json=payload)
         return httpx.Response(404, text=f"unexpected {url}")
 
     container = AppContainer(
@@ -873,26 +613,24 @@ async def test_classroom_sign_in_posts_stu_auto_sign_form(tmp_path: Path) -> Non
         buaa_transport=httpx.MockTransport(handler),
         run_migrations=True,
     )
-    container.session_mgr.save_domain_state(
-        "iclass:direct", {"user_id": "u-1", "session_id": "s-1"}
-    )
-    client = ClassroomClient(container.session_mgr, network_mode="direct")
-    res = await client.sign_in("cs-300", "20261115")
 
-    assert res.success and not res.already_signed
-    assert captured["url"] == (
-        "https://iclass.buaa.edu.cn:8181/app/course/stu_auto_sign.action"
+    direct_qr = await ClassroomClient(
+        container.session_mgr, network_mode="direct"
+    ).get_sign_qr("cs-300")
+    webvpn_qr = await ClassroomClient(
+        container.session_mgr, network_mode="webvpn"
+    ).get_sign_qr("cs-300")
+
+    assert captured["direct"] == (
+        "http://iclass.buaa.edu.cn:8081/app/common/get_timestamp.action"
     )
-    assert captured["form"] == {
-        "id": ["u-1"],
-        "courseSchedId": ["cs-300"],
-        "routerInfo": ["02:00:00:00:00:00"],
-        "longitude": ["0"],
-        "latitude": ["0"],
-        "machineInfo": ["Android"],
-    }
-    assert captured["session_id"] == "s-1"
-    assert captured["content_type"] == "application/x-www-form-urlencoded"
+    assert captured["webvpn"] == to_webvpn_url(SIGNIN_TIMESTAMP_VPN_URL)
+    expected = (
+        "http://iclass.buaa.edu.cn:8081/eschool/app/course/"
+        "stu_scan_sign.action?courseSchedId=cs-300&timestamp=1796005775672"
+    )
+    assert direct_qr.qr_url == expected
+    assert webvpn_qr.qr_url == expected
 
 
 async def test_sangfor_vpn_buaa_auth_and_business_routing(tmp_path: Path) -> None:
@@ -1366,3 +1104,207 @@ async def test_boya_preview_course_scheduled_5_minutes_before_select_start(
         )
         assert rem_4002.status == "expired"
         assert rem_4002.next_retry_at is None
+
+
+async def test_classroom_scan_auth_qr_and_poll(tmp_path: Path) -> None:
+    from app.buaa.classroom import ClassroomClient
+
+    captured: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "getQRCodeKey" in url:
+            captured["key_url"] = url
+            return httpx.Response(
+                200, text='getQRCodeKeyCallback({"status":"SUCC","qrcode_key":"k-1"})'
+            )
+        if "qrImg" in url:
+            captured["img_url"] = url
+            return httpx.Response(200, content=b"\x89PNG\x0d\x0a\x1a\x0aimg")
+        if "l/qrConnect" in url:
+            captured["poll_url"] = url
+            return httpx.Response(
+                200,
+                text='jsonpCallback({"status":"QRCODE_SCAN_SUCC","auth_code":"c-1"})',
+            )
+        return httpx.Response(404, text=f"unexpected {url}")
+
+    container = AppContainer(
+        settings=Settings(
+            data_dir=tmp_path / "data", frontend_dist_dir=tmp_path / "no_dist"
+        ),
+        buaa_transport=httpx.MockTransport(handler),
+        run_migrations=True,
+    )
+    client = ClassroomClient(container.session_mgr, network_mode="direct")
+
+    session = await client.start_scan_auth()
+    assert session.key == "k-1"
+    assert session.qr_png_base64
+    assert "redirect_uri=" in captured["key_url"]
+
+    status = await client.poll_scan_auth("k-1", "QRCODE_SCAN_ING")
+    assert status.status == "QRCODE_SCAN_SUCC"
+    assert status.auth_code == "c-1"
+    assert "key=k-1" in captured["poll_url"]
+    assert "lastStatus=QRCODE_SCAN_ING" in captured["poll_url"]
+
+
+async def test_classroom_scan_sign_submits_signed_params(tmp_path: Path) -> None:
+    import hashlib
+    import hmac as hmac_mod
+
+    from app.buaa.classroom import ClassroomClient
+
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "jumpMyCenter" in url:
+            return httpx.Response(
+                302,
+                headers={
+                    "location": "https://iclass.buaa.edu.cn:8347/index?loginName=23000001"
+                },
+            )
+        if "login.action" in url:
+            return httpx.Response(
+                200, json={"STATUS": "0", "result": {"id": "u-1", "sessionId": "s-1"}}
+            )
+        if "get_stu_course_sched.action" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "STATUS": "0",
+                    "result": [
+                        {
+                            "id": "cs-600",
+                            "courseName": "概率论",
+                            "classBeginTime": "2026-11-15 10:00:00",
+                            "classEndTime": "2026-11-15 11:40:00",
+                            "signStatus": 0,
+                        }
+                    ],
+                },
+            )
+        if "get_sign_secret.action" in url:
+            captured["code"] = request.url.params.get("code")
+            return httpx.Response(
+                200,
+                json={
+                    "STATUS": "0",
+                    "taskid": "t-1",
+                    "signSecret": "sec-1",
+                    "expire": 60,
+                },
+            )
+        if "get_timestamp.action" in url:
+            return httpx.Response(
+                200, json={"STATUS": "0", "timestamp": 1796008241590}
+            )
+        if "stu_scan_sign.action" in url:
+            captured["sign_url"] = url
+            captured["params"] = dict(request.url.params)
+            captured["sessionid"] = request.headers.get("sessionid")
+            captured["content_length"] = request.headers.get("content-length")
+            return httpx.Response(
+                200, json={"STATUS": "0", "result": {"stuSignStatus": 1}}
+            )
+        return httpx.Response(404, text=f"unexpected {url}")
+
+    container = AppContainer(
+        settings=Settings(
+            data_dir=tmp_path / "data", frontend_dist_dir=tmp_path / "no_dist"
+        ),
+        buaa_transport=httpx.MockTransport(handler),
+        run_migrations=True,
+    )
+    container.session_mgr.save_domain_state(
+        "iclass:direct", {"user_id": "u-1", "session_id": "s-1"}
+    )
+    client = ClassroomClient(container.session_mgr, network_mode="direct")
+
+    res = await client.scan_sign("cs-600", "code-1", "20261115")
+
+    assert res.success and not res.already_signed
+    assert captured["code"] == "code-1"
+    assert captured["sign_url"] == (
+        "https://iclass.buaa.edu.cn:8346/app/course/stu_scan_sign.action"
+        "?courseSchedId=cs-600&timestamp=1796008241590&id=u-1&taskid=t-1"
+        f"&nonce={captured['params']['nonce']}&signature={captured['params']['signature']}"
+    )
+    params = captured["params"]
+    expected = hmac_mod.new(
+        b"sec-1",
+        f"JYDSIGNt-1{params['nonce']}stu_scan_sign".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    assert params["signature"] == expected
+    assert captured["sessionid"] == "s-1"
+    assert captured["content_length"] == "0"
+
+
+async def test_classroom_scan_sign_expired_code_is_terminal(tmp_path: Path) -> None:
+    from app.buaa.classroom import ClassroomClient
+
+    submit_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal submit_count
+        url = str(request.url)
+        if "jumpMyCenter" in url:
+            return httpx.Response(
+                302,
+                headers={
+                    "location": "https://iclass.buaa.edu.cn:8347/index?loginName=23000001"
+                },
+            )
+        if "login.action" in url:
+            return httpx.Response(
+                200, json={"STATUS": "0", "result": {"id": "u-1", "sessionId": "s-1"}}
+            )
+        if "get_stu_course_sched.action" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "STATUS": "0",
+                    "result": [
+                        {
+                            "id": "cs-700",
+                            "courseName": "概率论",
+                            "classBeginTime": "2026-11-15 10:00:00",
+                            "classEndTime": "2026-11-15 11:40:00",
+                            "signStatus": 0,
+                        }
+                    ],
+                },
+            )
+        if "get_sign_secret.action" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "STATUS": "1",
+                    "ERRCODE": "101",
+                    "ERRMSG": "企业微信授权失败，请重新打开",
+                },
+            )
+        if "stu_scan_sign.action" in url:
+            submit_count += 1
+            return httpx.Response(200, json={"STATUS": "0"})
+        return httpx.Response(404, text=f"unexpected {url}")
+
+    container = AppContainer(
+        settings=Settings(
+            data_dir=tmp_path / "data", frontend_dist_dir=tmp_path / "no_dist"
+        ),
+        buaa_transport=httpx.MockTransport(handler),
+        run_migrations=True,
+    )
+    container.session_mgr.save_domain_state(
+        "iclass:direct", {"user_id": "u-1", "session_id": "s-1"}
+    )
+    client = ClassroomClient(container.session_mgr, network_mode="direct")
+
+    with pytest.raises(BusinessTerminalError, match="授权码已失效"):
+        await client.scan_sign("cs-700", "bad-code", "20261115")
+    assert submit_count == 0

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from app.buaa.classroom import ClassroomClient, ClassroomCourse
+from app.buaa.classroom import ClassroomClient, ClassroomCourse, ClassroomSignQr
 from app.buaa.ygdk import YgdkClient, YgdkOverviewData
 from app.container import AppContainer
 from app.core.config import Settings
@@ -113,6 +113,36 @@ async def test_sunshine_completion_expires_queued_reminder(container, monkeypatc
         assert session.query(NotificationEvent).one().status == "expired"
 
 
+def test_classroom_signin_qr_api_returns_scannable_payload(container, monkeypatch):
+    async def qr(_self, course_sched_id):
+        assert course_sched_id == "cs-100"
+        return ClassroomSignQr(
+            qr_url=(
+                "http://iclass.buaa.edu.cn:8081/eschool/app/course/"
+                "stu_scan_sign.action?courseSchedId=cs-100&timestamp=1796005775672"
+            ),
+            timestamp=1796005775672,
+        )
+
+    monkeypatch.setattr(ClassroomClient, "get_sign_qr", qr)
+    client = TestClient(create_app(container, start_scheduler=False))
+    assert (
+        client.post("/api/v1/auth/setup", json={"password": "admin-secret"}).status_code
+        == 200
+    )
+
+    response = client.get("/api/v1/classroom/signin-qr/cs-100")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "qr_url": (
+            "http://iclass.buaa.edu.cn:8081/eschool/app/course/"
+            "stu_scan_sign.action?courseSchedId=cs-100&timestamp=1796005775672"
+        ),
+        "timestamp": 1796005775672,
+    }
+
+
 def test_settings_manage_schedules_and_validate_input(container):
     client = TestClient(create_app(container, start_scheduler=False))
     assert client.get("/api/v1/network").status_code == 401
@@ -137,7 +167,7 @@ def test_settings_manage_schedules_and_validate_input(container):
     assert {mod["module"] for mod in modules} == {"classroom", "boya", "ygdk", "td"}
     enabled = client.put(
         "/api/v1/modules/classroom",
-        json={"enabled": True, "config_json": {"auto_sign": False}},
+        json={"enabled": True, "config_json": {}},
     )
     assert enabled.status_code == 200
     with container.session_factory() as session:
@@ -154,7 +184,7 @@ def test_settings_manage_schedules_and_validate_input(container):
     # Repeated requests preserve the existing plan.
     client.put(
         "/api/v1/modules/classroom",
-        json={"enabled": True, "config_json": {"auto_sign": False}},
+        json={"enabled": True, "config_json": {}},
     )
     with container.session_factory() as session:
         assert (
@@ -225,15 +255,12 @@ async def test_course_refresh_is_idempotent_and_separates_dates(container, monke
         assert (
             reminder.next_retry_at.astimezone(SHANGHAI_TZ).strftime("%H:%M") == "09:45"
         )
-        schedule = (
+        assert (
             session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261116:same-id")
-            .one()
+            .filter(TaskSchedule.business_key.like("classroom:signin:%"))
+            .count()
+            == 0
         )
-        schedule.status = "completed"
-        schedule.next_run_at = None
-        version = schedule.version
-        session.commit()
     await sync_classroom_today(
         container.session_factory,
         container.session_mgr,
@@ -241,12 +268,6 @@ async def test_course_refresh_is_idempotent_and_separates_dates(container, monke
         container.clock,
     )
     with container.session_factory() as session:
-        schedule = (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261116:same-id")
-            .one()
-        )
-        assert schedule.status == "completed" and schedule.version == version
         assert session.query(NotificationEvent).count() == 1
     signed["value"] = True
     await sync_classroom_today(
@@ -266,24 +287,22 @@ async def test_course_refresh_is_idempotent_and_separates_dates(container, monke
         container.clock,
     )
     with container.session_factory() as session:
-        assert (
-            session.query(TaskSchedule)
-            .filter_by(business_key="classroom:signin:20261117:same-id")
-            .one()
-            .status
-            == "enabled"
+        pending = (
+            session.query(NotificationEvent)
+            .filter_by(status="pending")
+            .all()
         )
+        assert len(pending) == 1
+        assert pending[0].event_key == "classroom:reminder:same-id:20261117"
 
 
-async def test_reminder_only_classroom_does_not_schedule_signin(container, monkeypatch):
+async def test_classroom_sync_schedules_reminders_only(container, monkeypatch):
     async def courses(_self, _date):
         return [ClassroomCourse("1", "课程", "20:00", "21:40", 0, {})]
 
     monkeypatch.setattr(ClassroomClient, "get_today_courses", courses)
     with container.session_factory() as session:
-        mod = session.get(ModuleConfig, "classroom")
-        mod.enabled = True
-        mod.config_json = {"auto_sign": False}
+        session.get(ModuleConfig, "classroom").enabled = True
         session.commit()
     await sync_classroom_today(
         container.session_factory,
@@ -294,7 +313,7 @@ async def test_reminder_only_classroom_does_not_schedule_signin(container, monke
     with container.session_factory() as session:
         assert (
             session.query(TaskSchedule)
-            .filter_by(task_type="classroom.auto_signin")
+            .filter(TaskSchedule.business_key.like("classroom:signin:%"))
             .count()
             == 0
         )
@@ -615,8 +634,8 @@ def test_notification_timing_change_preserves_waiting_signin(container):
             session,
             container.registry,
             name="课程签到",
-            task_type="classroom.auto_signin",
-            parameters={"course_sched_id": "1", "course_date": "20261116"},
+            task_type="classroom.sync_today",
+            parameters={},
             trigger_type="window",
             trigger_config={
                 "start_at": "2026-11-16 18:00:00",
