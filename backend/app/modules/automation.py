@@ -4,7 +4,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.core.time import Clock
-from app.db.models import ModuleConfig, NotificationEvent, TaskExecution, TaskSchedule
+from app.db.models import (
+    CampusAccount,
+    ModuleConfig,
+    NotificationEvent,
+    TaskExecution,
+    TaskSchedule,
+)
 from app.framework.tasks import (
     TaskRegistry,
     cancel_active_executions,
@@ -14,6 +20,38 @@ from app.framework.tasks import (
 from app.modules.config import MODULE_SETTINGS
 from app.notifications.service import REMINDER_EVENTS, expire_events
 from sqlalchemy.orm import Session
+
+AUTO_SIGN_TASKS = {"boya.auto_signin", "boya.auto_signout"}
+MODULE_NAMES = {
+    "classroom": "课堂签到",
+    "boya": "博雅课程",
+    "ygdk": "阳光打卡",
+    "td": "体能锻炼",
+}
+
+
+def module_blocking_reason(session: Session, task_type: str, module: str) -> str | None:
+    if module == "system":
+        return None
+
+    mod_cfg = session.get(ModuleConfig, module)
+    if mod_cfg is not None:
+        if not mod_cfg.enabled:
+            return f"{MODULE_NAMES.get(module, module)}模块未启用"
+        if task_type in AUTO_SIGN_TASKS and not mod_cfg.config_json.get(
+            "auto_sign", True
+        ):
+            return "自动签到已关闭"
+
+    account = session.query(CampusAccount).first()
+    if account is not None:
+        if not account.enabled:
+            return "校园账号已停用"
+        if not account.student_id or not account.encrypted_password:
+            return "校园账号尚未配置"
+        if account.auth_status == "captcha_required":
+            return "统一认证需要输入验证码，已暂停业务任务"
+    return None
 
 
 @dataclass(frozen=True)
@@ -170,20 +208,23 @@ def _reconcile_module(
 
     auto_sign = mod.config_json.get("auto_sign", True)
     for sched in session.query(TaskSchedule).filter(
-        TaskSchedule.module == mod.module, TaskSchedule.id != refresh.id
+        TaskSchedule.module == mod.module,
+        TaskSchedule.id != refresh.id,
+        TaskSchedule.status.in_(["enabled", "paused"]),
     ):
         if sched.task_type == RESERVATION_TASK:
             if not mod.enabled and sched.status == "enabled":
                 sched.status, sched.next_run_at = "paused", None
             elif mod.enabled and sched.status == "paused":
                 sched.status, sched.next_run_at = "enabled", now
-        elif sched.status == "enabled" and (
-            not mod.enabled or rebuild or not auto_sign
-        ):
-            sched.status, sched.next_run_at = "paused", None
+        elif sched.status == "paused" or not mod.enabled or rebuild or not auto_sign:
+            cancel_schedule(session, sched, now)
 
     if not mod.enabled or rebuild:
-        cancel_active_executions(session, now, TaskExecution.module == mod.module)
+        criteria = [TaskExecution.module == mod.module]
+        if mod.enabled:
+            criteria.append(TaskExecution.task_type != RESERVATION_TASK)
+        cancel_active_executions(session, now, *criteria)
         expire_events(
             event
             for event in session.query(NotificationEvent).filter_by(

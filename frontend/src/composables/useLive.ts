@@ -1,26 +1,58 @@
-import { onMounted, onUnmounted, ref } from 'vue';
-export function useLive(load: () => Promise<void>, seconds = 10) {
+import { onMounted, onUnmounted, ref, shallowRef, watch, type WatchSource } from 'vue';
+
+export function useLive<T>(load: () => Promise<T>, source?: WatchSource) {
+  const data = shallowRef<T>();
   const error = ref('');
   const loading = ref(true);
+  let version = 0;
   let active = true;
   let running = false;
-  let queued = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+
   async function refresh() {
     if (!active || document.hidden) return;
-    if (running) { queued = true; return; }
+    const request = ++version;
     running = true;
     clearTimeout(timer);
-    try { await load(); error.value = ''; }
-    catch (err) { error.value = err instanceof Error ? err.message : '获取状态失败'; }
-    finally {
-      loading.value = false; running = false;
-      if (active && queued) { queued = false; void refresh(); }
-      else if (active) timer = setTimeout(refresh, seconds * 1000);
+    try {
+      const result = await load();
+      if (request === version) {
+        data.value = result;
+        error.value = '';
+      }
+    } catch (err) {
+      if (request === version) error.value = err instanceof Error ? err.message : '获取状态失败';
+    } finally {
+      if (request === version) {
+        loading.value = running = false;
+        timer = setTimeout(refresh, 10000);
+      }
     }
   }
-  const wake = () => { void refresh(); };
-  onMounted(() => { void refresh(); document.addEventListener('visibilitychange', wake); window.addEventListener('focus', wake); });
-  onUnmounted(() => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('focus', wake); });
-  return { error, loading, refresh };
+
+  if (source)
+    watch(source, () => {
+      version++;
+      data.value = undefined;
+      error.value = '';
+      loading.value = true;
+      running = false;
+      void refresh();
+    });
+  const wake = () => {
+    if (!running) void refresh();
+  };
+  onMounted(() => {
+    wake();
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
+  });
+  onUnmounted(() => {
+    active = false;
+    version++;
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', wake);
+    window.removeEventListener('focus', wake);
+  });
+  return { data, error, loading, refresh };
 }

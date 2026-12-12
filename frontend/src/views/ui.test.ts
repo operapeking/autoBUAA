@@ -15,12 +15,12 @@ vi.mock('@/api/client', async (original) => {
     account: { get: vi.fn(), update: vi.fn(), login: vi.fn(), submitCaptcha: vi.fn() },
     network: { get: vi.fn(), set: vi.fn() },
     modules: { list: vi.fn(), update: vi.fn() },
-    classroom: { courses: vi.fn(), signinQr: vi.fn(), scanAuthStart: vi.fn(), scanAuthPoll: vi.fn(), scanSign: vi.fn() },
-    boya: { courses: vi.fn(), drop: vi.fn(), select: vi.fn(), sign: vi.fn(), reserve: vi.fn(), cancelReservation: vi.fn() },
-    ygdk: { overview: vi.fn() },
+    classroom: { sync: vi.fn(), courses: vi.fn(), signinQr: vi.fn(), scanAuthStart: vi.fn(), scanAuthPoll: vi.fn(), scanSign: vi.fn() },
+    boya: { sync: vi.fn(), courses: vi.fn(), drop: vi.fn(), select: vi.fn(), sign: vi.fn(), reserve: vi.fn(), cancelReservation: vi.fn() },
+    ygdk: { sync: vi.fn(), overview: vi.fn() },
     td: { overview: vi.fn(), sync: vi.fn() },
     tasks: { schedules: vi.fn(), executions: vi.fn() },
-    notifications: { events: vi.fn(), channels: vi.fn(), rules: vi.fn(), updateChannel: vi.fn(), test: vi.fn() },
+    notifications: { events: vi.fn(), channels: vi.fn(), rules: vi.fn(), updateRule: vi.fn(), updateChannel: vi.fn(), test: vi.fn() },
     auth: { changePassword: vi.fn() },
   } };
 });
@@ -40,6 +40,13 @@ function render(component: Component) {
   const dispose = () => { app.unmount(); element.remove(); };
   cleanups.push(dispose);
   return { element, dispose };
+}
+async function switchTab(element:HTMLElement, name:string) {
+  const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === name)!;
+  tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+  tab.click();
+  await nextTick();
+  await flush();
 }
 async function input(element: HTMLElement, id: string, value: string) {
   const field = element.querySelector<HTMLInputElement>(id)!;
@@ -69,8 +76,7 @@ describe('校园事务', () => {
     const overview = { academic_year: '2026-2027', semester: 1, term_name: '2026-2027 学年第 1 学期', term_count: 31, term_target: 32, attendance_count: 30, activity_count: 1, running_count: 0 };
     vi.mocked(api.td.overview).mockResolvedValue({ synced: true, synced_at: '2026-11-16T10:00:00+08:00', overview });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '体能锻炼')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '体能锻炼');
     expect(element.textContent).toContain('31 / 32');
     expect(element.textContent).toContain('TD 考勤机');
     expect(element.textContent).not.toContain('已达标');
@@ -85,8 +91,7 @@ describe('校园事务', () => {
     vi.mocked(api.td.overview).mockResolvedValue({ synced: true, synced_at: null, overview: { academic_year: '2026-2027', semester: 1, term_name: '秋学期', term_count: 0, term_target: 32, attendance_count: 0, activity_count: 0, running_count: 0 } });
     vi.mocked(api.td.sync).mockRejectedValue(new Error('健康云网络请求失败'));
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '体能锻炼')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '体能锻炼');
     [...element.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '刷新状态')!.click(); await flush();
     expect(element.querySelector('[role="alert"]')!.textContent).toContain('健康云网络请求失败');
     expect(element.textContent).toContain('0 / 32');
@@ -96,8 +101,7 @@ describe('校园事务', () => {
     const course: BoyaCourse = { course_id: 903, chosen_id: 1903, name: '文化讲座', selected: true, cancel_end: '2026-11-16T11:00:00+08:00', course_start: '2026-11-17T10:00:00+08:00', location: '报告厅', sub_category: '美育', sign_method: '', has_autonomous_sign: false, select_start: null, select_end: null, current_count: 1, max_count: 10, signin_done: false, signout_done: false, checkin: null, pass_status: null };
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [course], statistics: {} });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '博雅课程')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '博雅课程');
     const selected = element.querySelector('[aria-labelledby="boya-selected-title"]')!;
     expect(selected.textContent).toContain('退选截止');
     const button = [...selected.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '退选')!;
@@ -119,8 +123,7 @@ describe('校园事务', () => {
       { ...base, course_id: 908, chosen_id: null },
     ], statistics: {} });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '博雅课程')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '博雅课程');
     const dropButtons = () => [...element.querySelectorAll<HTMLButtonElement>('[aria-labelledby="boya-selected-title"] button')].filter(button => button.textContent === '退选');
     expect(dropButtons()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1000); await flush();
@@ -128,7 +131,8 @@ describe('校园事务', () => {
     expect(api.boya.drop).not.toHaveBeenCalled();
   });
   it('博雅课程分为两个模块，各自按照开课时间排序并显示星期与考勤考核', async () => {
-    const base: BoyaCourse = { course_id: 1, name: '已选较晚课程', location: '报告厅', sub_category: '美育', sign_method: '自主签到', has_autonomous_sign: true, selected: true, chosen_id: 101, course_start: '2026-11-18T10:00:00+08:00', select_start: null, select_end: null, current_count: 1, max_count: 30, signin_done: true, signout_done: false, checkin: 5, pass_status: null };
+    vi.setSystemTime(new Date('2026-11-18T11:55:00+08:00'));
+    const base: BoyaCourse = { course_id: 1, signout_start:'2026-11-18T11:50:00+08:00',signout_end:'2026-11-18T12:00:00+08:00', name: '已选较晚课程', location: '报告厅', sub_category: '美育', sign_method: '自主签到', has_autonomous_sign: true, selected: true, chosen_id: 101, course_start: '2026-11-18T10:00:00+08:00', select_start: null, select_end: null, current_count: 1, max_count: 30, signin_done: true, signout_done: false, checkin: 5, pass_status: null };
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [
       base,
       { ...base, course_id: 2, name: '可选较晚课程', selected: false },
@@ -138,8 +142,7 @@ describe('校园事务', () => {
       { ...base, course_id: 6, name: '可选时间待公布', selected: false, course_start: 'invalid' },
     ], statistics: {} });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '博雅课程')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '博雅课程');
     const selected = element.querySelector('[aria-labelledby="boya-selected-title"]')!;
     const available = element.querySelector('[aria-labelledby="boya-selection-title"]')!;
     expect([...selected.querySelectorAll('article h4')].map(heading => heading.textContent)).toEqual(['已选较早课程', '已选较晚课程', '已选时间待公布']);
@@ -159,8 +162,7 @@ describe('校园事务', () => {
     const course: BoyaCourse = { course_id: 902, name: '科学讲座', location: '沙河', sub_category: '科技', sign_method: '', has_autonomous_sign: false, selected: false, chosen_id: null, course_start: '2099-12-01T20:00:00+08:00', select_start: '2020-12-01T18:00:00+08:00', select_end: '2099-12-01T19:00:00+08:00', current_count: 1, max_count: 10, signin_done: false, signout_done: false, checkin: null, pass_status: null };
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [course], statistics: {} });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '博雅课程')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '博雅课程');
     expect(element.querySelector('[aria-labelledby="boya-selected-title"]')!.textContent).toContain('暂无已选课程');
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [{ ...course, selected: true, chosen_id: 100 }], statistics: {} });
     [...element.querySelectorAll<HTMLButtonElement>('[aria-labelledby="boya-selection-title"] button')].find(button => button.textContent === '报名')!.click(); await flush();
@@ -170,15 +172,15 @@ describe('校园事务', () => {
   });
   it('保存博雅校区过滤设置', async () => {
     const { element } = render(CampusView); await flush();
+    await switchTab(element, '博雅课程');
     element.querySelector<HTMLButtonElement>('[aria-label="博雅课程按照校区过滤"]')!.click(); await flush();
-    expect(api.modules.update).toHaveBeenCalledWith('boya', { enabled: false, config_json: { auto_sign: true, filter_by_campus: false } });
+    expect(api.modules.update).toHaveBeenCalledWith('boya', { enabled: false, config_json: { filter_by_campus: false } });
   });
   it('预告和满额课程支持预约及取消预约', async () => {
     const course = { course_id: 901, name: '艺术讲座', location: '沙河', sub_category: '美育', sign_method: '', has_autonomous_sign: false, selected: false, chosen_id: null, course_start: '2099-12-01T20:00:00+08:00', select_start: '2099-12-01T18:00:00+08:00', select_end: '2099-12-01T19:00:00+08:00', current_count: 10, max_count: 10, signin_done: false, signout_done: false, checkin: null, pass_status: null };
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [course], statistics: {} });
     const { element } = render(CampusView); await flush();
-    const tab = [...element.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '博雅课程')!;
-    tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })); tab.click(); await nextTick(); await flush();
+    await switchTab(element, '博雅课程');
     const reserve = [...element.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '预约报名')!;
     expect(reserve.disabled).toBe(false);
     vi.mocked(api.boya.courses).mockResolvedValue({ courses: [{ ...course, reservation_status: 'enabled' }], statistics: {} });
@@ -293,4 +295,84 @@ it('执行记录显示任务结果与通知状态', async () => {
   const { element } = render(ActivityView); await flush();
   expect(element.textContent).toContain('高等数学签到成功');
   expect(element.textContent).toContain('成功');
+});
+
+it('切换业务停止课堂二维码轮询，后续更新当前业务',async()=>{
+ vi.mocked(api.classroom.courses).mockResolvedValue({courses:[{course_sched_id:'1',course_name:'数学',class_begin_time:'10:00',class_end_time:'11:00',signed:false}]});
+ const {element}=render(CampusView);await flush();
+ expect(api.boya.courses).not.toHaveBeenCalled();
+ expect(api.td.overview).not.toHaveBeenCalled();
+ element.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click();await flush();
+ await switchTab(element,'博雅课程');
+ await vi.advanceTimersByTimeAsync(10000);await flush();
+ expect(api.classroom.signinQr).toHaveBeenCalledOnce();
+ expect(api.classroom.courses).toHaveBeenCalledOnce();
+ expect(api.boya.courses).toHaveBeenCalledTimes(2);
+});
+
+it('慢速授权响应期间保持单次轮询，关闭后忽略返回结果',async()=>{
+ vi.mocked(api.classroom.courses).mockResolvedValue({courses:[{course_sched_id:'1',course_name:'数学',class_begin_time:'10:00',class_end_time:'11:00',signed:false}]});
+ let resolve!: (result:{status:string;auth_code:string})=>void;
+ vi.mocked(api.classroom.scanAuthPoll).mockImplementation(()=>new Promise(done=>{resolve=done}));
+ const {element}=render(CampusView); await flush();
+ const toggle=element.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!;
+ toggle.click();await flush();
+ [...element.querySelectorAll('button')].find(b=>b.textContent==='改用授权自动签到')!.click();await flush();
+ await vi.advanceTimersByTimeAsync(6000);
+ expect(api.classroom.scanAuthPoll).toHaveBeenCalledOnce();
+ toggle.click();await flush();
+ resolve({status:'QRCODE_SCAN_SUCC',auth_code:'expired'});await flush();
+ expect(api.classroom.scanSign).not.toHaveBeenCalled();
+});
+
+it('报名与课后签退按钮随各自时段更新',async()=>{
+ vi.setSystemTime(new Date('2026-11-16T10:00:00+08:00'));
+ const start='2026-11-16T10:00:01+08:00',end='2026-11-16T10:00:03+08:00';
+ const course:BoyaCourse={course_id:12,name:'科学讲座',location:'沙河',sub_category:'科技',sign_method:'自主签到',has_autonomous_sign:true,selected:false,chosen_id:null,course_start:null,select_start:start,select_end:end,current_count:2,max_count:10,signin_done:true,signout_done:false,checkin:5,pass_status:null};
+ vi.mocked(api.boya.courses).mockResolvedValue({courses:[course,{...course,selected:true,course_id:13,is_ended:true,signout_start:start,signout_end:end}],statistics:{}});
+ const {element}=render(CampusView);await flush();
+ await switchTab(element,'博雅课程');
+ const actions=()=>[...element.querySelectorAll('article button')].map(b=>b.textContent);
+ expect(actions()).toEqual(['预约报名']);
+ await vi.advanceTimersByTimeAsync(1000);
+ expect(actions()).toEqual(['签退','预约报名','报名']);
+ await vi.advanceTimersByTimeAsync(2000);
+ expect(actions()).toEqual([]);
+ expect(element.textContent).toContain('报名已截止');
+});
+
+it('执行记录按业务筛选，并显示最近一次通知失败信息',async()=>{
+ vi.mocked(api.tasks.executions).mockResolvedValue([]);
+ vi.mocked(api.notifications.events).mockResolvedValue([{id:1,title:'签到提醒',body:'讲座',module:'boya',status:'failed',created_at:'2026-11-16T10:00:00Z',next_retry_at:null,deliveries:[{status:'failed',error_message:'推送服务无响应',attempted_at:'2026-11-16T10:00:10Z'}]}]);
+ const {element}=render(ActivityView);await flush();
+ expect(api.tasks.schedules).not.toHaveBeenCalled();
+ expect(api.notifications.events).not.toHaveBeenCalled();
+ const filter=element.querySelector('select')!;
+ filter.value='boya';filter.dispatchEvent(new Event('change'));await flush();
+ expect(api.tasks.executions).toHaveBeenLastCalledWith('boya');
+ await switchTab(element,'通知记录');
+ expect(api.notifications.events).toHaveBeenCalledWith('boya');
+ expect(element.textContent).toContain('推送服务无响应');
+});
+
+it('切换业务后忽略延迟返回的课堂请求',async()=>{
+ let resolve!:(result:{courses:[]})=>void;
+ vi.mocked(api.classroom.courses).mockImplementationOnce(()=>new Promise(done=>{resolve=done}));
+ const {element}=render(CampusView);await flush();
+ await switchTab(element,'博雅课程');
+ expect(element.textContent).toContain('暂无已选课程');
+ resolve({courses:[]});await flush();
+ expect(element.textContent).toContain('暂无已选课程');
+ expect(element.textContent).not.toContain('今日暂无课程');
+});
+
+it('通知提前时间保存失败后显示原值',async()=>{
+ vi.mocked(api.notifications.rules).mockResolvedValue([{id:1,event_type:'signup_reminder',module:'boya',enabled:true,advance_minutes:5,description:'博雅选课提醒'}]);
+ vi.mocked(api.notifications.updateRule).mockRejectedValue(new Error('保存失败'));
+ const {element}=render(SettingsView);await flush();
+ const field=element.querySelector<HTMLInputElement>('input[aria-label="博雅选课提醒提前分钟"]')!;
+ field.value='20';field.dispatchEvent(new Event('change'));await flush();
+ expect(api.notifications.updateRule).toHaveBeenCalledWith(1,{enabled:true,advance_minutes:20});
+ expect(field.value).toBe('5');
+ expect(element.querySelector('[role="alert"]')?.textContent).toContain('保存失败');
 });

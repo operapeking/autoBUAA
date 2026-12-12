@@ -287,11 +287,7 @@ async def test_course_refresh_is_idempotent_and_separates_dates(container, monke
         container.clock,
     )
     with container.session_factory() as session:
-        pending = (
-            session.query(NotificationEvent)
-            .filter_by(status="pending")
-            .all()
-        )
+        pending = session.query(NotificationEvent).filter_by(status="pending").all()
         assert len(pending) == 1
         assert pending[0].event_key == "classroom:reminder:same-id:20261117"
 
@@ -564,6 +560,7 @@ async def test_boya_regular_reminders_and_confirmed_window_completion(
     client.post("/api/v1/auth/setup", json={"password": "admin-secret"})
     response = client.get("/api/v1/boya/courses")
     assert response.status_code == 200
+    assert response.json()["courses"][0]["signout_end"] == "2026-11-16T22:00:00+08:00"
     assert response.json()["courses"][0]["signin_done"] is True
     assert response.json()["courses"][0]["signout_done"] is True
     assert response.json()["courses"][0]["course_start"].endswith("+08:00")
@@ -938,3 +935,158 @@ async def test_boya_campus_reminders_and_refresh_preserve_reservation(
                 .status
                 == "enabled"
             )
+
+
+def test_course_rule_disable_refresh_and_reenable(container, monkeypatch):
+    async def courses(_self, _date):
+        return [ClassroomCourse("1", "课程", "20:00", "21:40", 0, {})]
+
+    monkeypatch.setattr(ClassroomClient, "get_today_courses", courses)
+    client = TestClient(create_app(container, start_scheduler=False))
+    client.post("/api/v1/auth/setup", json={"password": "admin-secret"})
+    client.put("/api/v1/modules/classroom", json={"enabled": True})
+    rule = next(
+        r
+        for r in client.get("/api/v1/notifications/rules").json()
+        if r["module"] == "classroom"
+    )
+    url = f"/api/v1/notifications/rules/{rule['id']}"
+
+    def check(expected):
+        with container.session_factory() as session:
+            reminder = session.query(NotificationEvent).one()
+            assert reminder.status == expected
+            if expected == "expired":
+                assert reminder.next_retry_at is None
+            return reminder.next_retry_at
+
+    assert client.post("/api/v1/classroom/sync").is_success
+    check("pending")
+    assert client.put(url, json={"enabled": False}).is_success
+    check("expired")
+    assert client.post("/api/v1/classroom/sync").is_success
+    check("expired")
+    assert client.put(url, json={"enabled": True, "advance_minutes": 20}).is_success
+    assert client.post("/api/v1/classroom/sync").is_success
+    assert check("pending") == container.clock.now_utc() + timedelta(minutes=100)
+
+
+async def test_disabling_module_during_fetch_prevents_new_reminders(
+    container, monkeypatch
+):
+    async def courses(_self, _date):
+        with container.session_factory() as session:
+            session.get(ModuleConfig, "classroom").enabled = False
+            session.commit()
+        return [ClassroomCourse("1", "课程", "20:00", "21:40", 0, {})]
+
+    monkeypatch.setattr(ClassroomClient, "get_today_courses", courses)
+    with container.session_factory() as session:
+        session.get(ModuleConfig, "classroom").enabled = True
+        session.commit()
+    await sync_classroom_today(
+        container.session_factory,
+        container.session_mgr,
+        container.registry,
+        container.clock,
+    )
+    with container.session_factory() as session:
+        assert session.query(NotificationEvent).count() == 0
+
+
+def test_events_filter_and_batch_delivery_queries(container):
+    from app.db.models import NotificationDelivery
+    from sqlalchemy import event
+
+    client = TestClient(create_app(container, start_scheduler=False))
+    client.post("/api/v1/auth/setup", json={"password": "admin-secret"})
+    with container.session_factory() as session:
+        for index, module in enumerate(["classroom", "boya", "boya", "boya"]):
+            row = publish_event(
+                session,
+                event_type="test",
+                event_key=f"event:{index}",
+                module=module,
+                payload={},
+                clock=container.clock,
+            )
+            for number in [2, 1]:
+                session.add(
+                    NotificationDelivery(
+                        event_id=row.id, attempt_no=number, status="failed"
+                    )
+                )
+        session.commit()
+    queries = []
+
+    def record_query(conn, cursor, statement, parameters, context, executemany):
+        if "FROM notification_deliveries" in statement:
+            queries.append(statement)
+
+    event.listen(container.engine, "before_cursor_execute", record_query)
+    try:
+        events = client.get("/api/v1/notifications/events?module=boya").json()
+    finally:
+        event.remove(container.engine, "before_cursor_execute", record_query)
+    assert len(queries) == 1
+    assert [e["event_key"] for e in events] == ["event:3", "event:2", "event:1"]
+    assert all([d["attempt_no"] for d in e["deliveries"]] == [1, 2] for e in events)
+
+
+def test_initialization_preserves_user_rules(container):
+    from app.db.init_db import seed_defaults
+    from app.db.models import NotificationRule
+
+    with container.session_factory() as session:
+        rule = NotificationRule(
+            module="system", event_type="custom", enabled=False, advance_minutes=37
+        )
+        session.add(rule)
+        session.commit()
+        count = session.query(NotificationRule).count()
+        seed_defaults(session)
+        assert session.query(NotificationRule).count() == count
+        assert (
+            session.query(NotificationRule)
+            .filter_by(id=rule.id, enabled=False, advance_minutes=37)
+            .one()
+        )
+
+
+def test_active_schedule_filter_and_order(container, boya_reservation):
+    client, _, _, _ = boya_reservation
+    with container.session_factory() as session:
+        for name, status, minutes in [
+            ("paused", "paused", None),
+            ("later", "enabled", 10),
+            ("past", "completed", None),
+            ("cancelled", "cancelled", None),
+            ("first", "enabled", 1),
+        ]:
+            schedule = create_schedule(
+                session,
+                container.registry,
+                name=name,
+                task_type="boya.sync_courses",
+                parameters={},
+                trigger_type="interval",
+                trigger_config={"interval_seconds": 600},
+                clock=container.clock,
+            )
+            schedule.status = status
+            schedule.next_run_at = (
+                container.clock.now_utc() + timedelta(minutes=minutes)
+                if minutes
+                else None
+            )
+        session.commit()
+    url = "/api/v1/tasks/schedules?module=boya"
+    names = {"paused", "later", "past", "cancelled", "first"}
+    assert names.issubset({s["name"] for s in client.get(url).json()})
+    active = client.get(url + "&active_only=true").json()
+    assert [s["name"] for s in active if s["name"] in names] == [
+        "first",
+        "later",
+        "paused",
+    ]
+    assert all(s["module"] == "boya" for s in active)

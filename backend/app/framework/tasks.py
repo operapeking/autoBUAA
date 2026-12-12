@@ -229,6 +229,10 @@ def create_schedule(
                 )
             ):
                 return existing
+            cancel_active_executions(
+                session, now_utc, TaskExecution.schedule_id == existing.id
+            )
+            existing.blocking_reason = None
             existing.name = name
             existing.parameters_json = validated_params.model_dump()
             existing.trigger_type = trigger_type

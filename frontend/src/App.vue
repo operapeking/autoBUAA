@@ -2,24 +2,93 @@
 import { onMounted, ref } from 'vue';
 import { api, setUnauthorizedHandler, type AuthStatus } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import Icon from '@/components/Icon.vue';
 import AuthGate from './views/AuthGate.vue';
 import CampusView from './views/CampusView.vue';
 import ActivityView from './views/ActivityView.vue';
 import SettingsView from './views/SettingsView.vue';
-const auth = ref<AuthStatus>({ initialized: false, authenticated: false });
-const loading = ref(true), error = ref('');
+
+const auth = ref<AuthStatus>();
+const error = ref('');
 const tab = ref('campus');
-const items = [{ id: 'campus', label: '校园事务', symbol: '◫' }, { id: 'activity', label: '执行记录', symbol: '≡' }, { id: 'settings', label: '设置', symbol: '⚙' }];
-async function authenticate() { try { auth.value = await api.auth.status(); } catch (err) { error.value = err instanceof Error ? err.message : '连接失败'; } finally { loading.value = false; } }
-async function logout() { try { await api.auth.logout(); auth.value.authenticated = false; } catch (err) { error.value = err instanceof Error ? err.message : '退出失败'; } }
-onMounted(() => { setUnauthorizedHandler(() => { auth.value.authenticated = false; }); void authenticate(); });
+const items = [
+  { id: 'campus', label: '校园事务' },
+  { id: 'activity', label: '执行记录' },
+  { id: 'settings', label: '设置' },
+] as const;
+
+async function authenticate() {
+  error.value = '';
+  try {
+    auth.value = await api.auth.status();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '连接失败';
+  }
+}
+
+function signedOut() {
+  auth.value = { initialized: true, authenticated: false };
+  tab.value = 'campus';
+  error.value = '';
+}
+
+async function logout() {
+  try {
+    await api.auth.logout();
+    signedOut();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : '退出失败';
+  }
+}
+
+function navigate(id: string) {
+  tab.value = id;
+  window.scrollTo(0, 0);
+}
+onMounted(() => {
+  setUnauthorizedHandler(signedOut);
+  void authenticate();
+});
 </script>
+
 <template>
-  <div v-if="loading" class="auth-page">正在连接 autoBUAA…</div>
-  <AuthGate v-else-if="!auth.authenticated" :initialized="auth.initialized" @authenticated="authenticate" />
-  <div v-else class="app-shell">
-    <aside class="sidebar"><div class="brand"><span class="brand-mark">A</span><div><p class="font-semibold tracking-tight">autoBUAA</p><p class="text-xs text-muted-foreground mt-1">校园生活助手</p></div></div><nav class="nav-list" aria-label="主导航"><Button v-for="item in items" :key="item.id" :variant="tab === item.id ? 'secondary' : 'ghost'" class="justify-start gap-3 w-full" :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id"><span aria-hidden="true" class="text-lg w-5">{{ item.symbol }}</span>{{ item.label }}</Button></nav><div class="sidebar-footer"><span class="text-xs text-muted-foreground">autoBUAA</span><Button variant="ghost" size="sm" @click="logout">退出登录</Button></div></aside>
-    <main class="main-area"><p v-if="error" role="alert" class="error-box mb-5">{{ error }}</p><CampusView v-if="tab === 'campus'" /><ActivityView v-else-if="tab === 'activity'" /><SettingsView v-else /></main>
+  <div v-if="!auth" class="auth-page gap-3">
+    <template v-if="error">
+      <span role="alert">{{ error }}</span>
+      <Button @click="authenticate">重试</Button>
+    </template>
+    <span v-else>正在连接 autoBUAA…</span>
   </div>
-  <p v-if="error && !auth.authenticated" role="alert" class="error-box fixed bottom-5 left-5">{{ error }}</p>
+  <AuthGate v-else-if="!auth.authenticated" :initialized="auth.initialized" @authenticated="authenticate" />
+  <template v-else>
+    <header class="border-b bg-white">
+      <div class="page-width flex items-center justify-between h-15 md:h-18">
+        <div class="brand">
+          <span class="brand-mark"><Icon name="logo" /></span>
+          autoBUAA
+        </div>
+        <nav class="nav-list" aria-label="主导航">
+          <button
+            v-for="item in items"
+            :key="item.id"
+            :aria-current="tab === item.id ? 'page' : undefined"
+            @click="navigate(item.id)"
+          >
+            <Icon :name="item.id" />
+            {{ item.label }}
+          </button>
+        </nav>
+        <Button variant="ghost" size="sm" class="text-muted-foreground" @click="logout">
+          <Icon name="logout" />
+          退出登录
+        </Button>
+      </div>
+    </header>
+    <main class="page-width main-area">
+      <p v-if="error" role="alert" class="error-box mb-5">{{ error }}</p>
+      <CampusView v-if="tab === 'campus'" />
+      <ActivityView v-else-if="tab === 'activity'" />
+      <SettingsView v-else />
+    </main>
+  </template>
 </template>

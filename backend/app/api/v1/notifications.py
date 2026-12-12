@@ -9,14 +9,14 @@ from app.core.crypto import SecretCipher, mask_secret
 from app.core.time import format_shanghai_iso
 from app.db.models import (
     NotificationChannel,
-    NotificationDelivery,
     NotificationEvent,
     NotificationRule,
 )
 from app.modules.automation import request_module_refresh
-from app.notifications.service import publish_event
+from app.notifications.service import REMINDER_EVENTS, expire_events, publish_event
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import selectinload
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -173,12 +173,22 @@ def update_rule(
         rule = session.get(NotificationRule, rule_id)
         if rule is None:
             raise HTTPException(status_code=404, detail="通知规则不存在")
+        changed = (
+            rule.enabled != payload.enabled
+            or rule.advance_minutes != payload.advance_minutes
+        )
         rule.enabled = payload.enabled
         rule.advance_minutes = payload.advance_minutes
         if payload.channel_id is not None:
             rule.channel_id = payload.channel_id
         # Course reminders are scheduled during refreshes; rebuild them with the new timing.
-        if rule.module in {"classroom", "boya"}:
+        if not rule.enabled and rule.event_type in REMINDER_EVENTS:
+            expire_events(
+                session.query(NotificationEvent).filter_by(
+                    module=rule.module, event_type=rule.event_type, status="pending"
+                )
+            )
+        elif changed and rule.module in {"classroom", "boya"}:
             request_module_refresh(session, rule.module, container.clock)
         session.commit()
         return _serialize_rule(rule)
@@ -186,23 +196,22 @@ def update_rule(
 
 @router.get("/events")
 def list_events(
+    module: str | None = None,
     status_filter: str | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
     container: AppContainer = Depends(require_admin),
 ) -> list[dict[str, Any]]:
     with container.session_factory() as session:
-        q = session.query(NotificationEvent)
+        q = session.query(NotificationEvent).options(
+            selectinload(NotificationEvent.deliveries)
+        )
+        if module:
+            q = q.filter_by(module=module)
         if status_filter:
             q = q.filter(NotificationEvent.status == status_filter)
         rows = q.order_by(NotificationEvent.id.desc()).limit(limit).all()
         result: list[dict[str, Any]] = []
         for ev in rows:
-            deliveries = (
-                session.query(NotificationDelivery)
-                .filter_by(event_id=ev.id)
-                .order_by(NotificationDelivery.attempt_no.asc())
-                .all()
-            )
             result.append(
                 {
                     "id": ev.id,
@@ -227,7 +236,7 @@ def list_events(
                             "error_message": d.error_message,
                             "attempted_at": format_shanghai_iso(d.attempted_at),
                         }
-                        for d in deliveries
+                        for d in sorted(ev.deliveries, key=lambda row: row.attempt_no)
                     ],
                 }
             )

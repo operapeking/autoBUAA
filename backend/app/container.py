@@ -10,7 +10,11 @@ from app.db import init_db
 from app.db.base import Base, build_engine, build_session_factory
 from app.framework.scheduler import UnifiedScheduler
 from app.framework.tasks import TaskRegistry
-from app.modules.automation import cleanup_obsolete_state, reconcile_automation
+from app.modules.automation import (
+    cleanup_obsolete_state,
+    module_blocking_reason,
+    reconcile_automation,
+)
 from app.modules.tasks import register_all_tasks
 from app.notifications.service import NotificationDispatcher
 
@@ -70,4 +74,5 @@ class AppContainer:
             clock=self.clock,
             concurrency=self.settings.scheduler_concurrency,
             poll_seconds=self.settings.scheduler_poll_seconds,
+            blocking_reason=module_blocking_reason,
         )

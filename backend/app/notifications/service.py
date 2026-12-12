@@ -132,13 +132,18 @@ def publish_event(
     schedule_id: int | None = None,
     clock: Clock | None = None,
     bypass_rule_check: bool = False,
+    reschedule_unsent: bool = False,
 ) -> NotificationEvent | None:
     """Persist a deduplicated notification event in the current DB transaction."""
     clk = clock or default_clock
     now_utc = clk.now_utc()
 
     existing = session.query(NotificationEvent).filter_by(event_key=event_key).first()
-    if existing is not None:
+    if existing is not None and (
+        not reschedule_unsent
+        or existing.attempts
+        or existing.status not in {"pending", "expired"}
+    ):
         return None
 
     if not bypass_rule_check:
@@ -154,6 +159,14 @@ def publish_event(
     )
     if exp <= now_utc or exp <= scheduled_send:
         return None
+
+    if existing is not None:
+        existing.title, existing.body = title, body
+        existing.payload_json = safe_payload
+        existing.status = "pending"
+        existing.next_retry_at = scheduled_send
+        existing.expires_at = exp
+        return existing
 
     event = NotificationEvent(
         event_key=event_key,

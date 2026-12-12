@@ -75,11 +75,16 @@ def _serialize_execution(
 @router.get("/schedules")
 def list_schedules(
     module: str | None = None,
+    active_only: bool = False,
     status_filter: str | None = Query(default=None, alias="status"),
     container: AppContainer = Depends(require_admin),
 ) -> list[dict[str, Any]]:
     with container.session_factory() as session:
         q = session.query(TaskSchedule)
+        if active_only:
+            q = q.filter(TaskSchedule.status.in_(("enabled", "paused"))).order_by(
+                TaskSchedule.next_run_at.asc().nulls_last()
+            )
         if module:
             q = q.filter(TaskSchedule.module == module)
         if status_filter:

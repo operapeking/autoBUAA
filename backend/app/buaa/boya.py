@@ -180,6 +180,15 @@ def parse_boya_dt(value: str | None) -> datetime | None:
     return None
 
 
+def parse_sign_window(
+    config: dict[str, Any], sign_type: int
+) -> tuple[datetime | None, datetime | None]:
+    prefix = "sign" if sign_type == 1 else "signOut"
+    return parse_boya_dt(config.get(f"{prefix}StartDate")), parse_boya_dt(
+        config.get(f"{prefix}EndDate")
+    )
+
+
 def _parse_campus_str(raw_campus: Any) -> str:
     if isinstance(raw_campus, list):
         return ",".join(str(x) for x in raw_campus if x)

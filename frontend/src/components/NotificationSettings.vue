@@ -1,34 +1,133 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { onMounted, reactive, ref } from 'vue';
 import { api, type NotificationRule } from '@/api/client';
-import { useLive } from '@/composables/useLive';
+import { useAction } from '@/composables/useAction';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
-const channelId = ref<number | null>(null), hasKey = ref(false), busy = ref(false), message = ref(''), error = ref('');
-const form = reactive({ enabled: false, server_url: 'https://api.day.app', device_key: '', group: 'autoBUAA' });
-const rules = ref<NotificationRule[]>([]);
-let initialized = false;
-const { error: loadError } = useLive(async () => {
-  if (initialized) return;
-  const [channels, r] = await Promise.all([api.notifications.channels(), api.notifications.rules()]);
-  const channel = channels[0];
-  if (channel) { channelId.value = channel.id; form.enabled = channel.enabled; form.server_url = channel.server_url; form.group = channel.extra.group || 'autoBUAA'; hasKey.value = channel.has_device_key; }
-  rules.value = r; initialized = true;
+
+const channelId = ref<number>();
+const hasKey = ref(false);
+const form = reactive({
+  enabled: false,
+  server_url: 'https://api.day.app',
+  device_key: '',
+  group: 'autoBUAA',
 });
-async function act(fn: () => Promise<void>) { if (busy.value) return; busy.value = true; message.value = ''; error.value = ''; try { await fn(); } catch (err) { error.value = err instanceof Error ? err.message : '保存失败'; } finally { busy.value = false; } }
-async function save() {
-  if (channelId.value === null) return;
-  await api.notifications.updateChannel(channelId.value, { ...form, device_key: form.device_key || undefined, name: 'Bark' });
-  if (form.device_key) hasKey.value = true;
-  form.device_key = ''; message.value = '通知设置已保存';
+const rules = ref<NotificationRule[]>([]);
+const { busy, error, message, act } = useAction();
+const timedRules = ['signup_reminder', 'signin_reminder', 'signout_reminder'];
+
+async function load() {
+  const [channels, items] = await Promise.all([api.notifications.channels(), api.notifications.rules()]);
+  const channel = channels[0];
+  if (!channel) throw new Error('找不到 Bark 通知通道');
+  channelId.value = channel.id;
+  form.enabled = channel.enabled;
+  form.server_url = channel.server_url;
+  form.group = channel.extra.group || 'autoBUAA';
+  hasKey.value = channel.has_device_key;
+  rules.value = items;
+}
+onMounted(() => act(load));
+async function save(event: SubmitEvent) {
+  const id = channelId.value;
+  if (!id) return;
+  const test = event.submitter?.id === 'test-bark';
+  const key = form.device_key.trim();
+  if (form.enabled && !hasKey.value && !key) throw new Error('请输入设备密钥');
+  await api.notifications.updateChannel(id, { ...form, device_key: key || undefined, name: 'Bark' });
+  if (key) hasKey.value = true;
+  form.device_key = '';
+  if (test) {
+    const result = await api.notifications.test(id);
+    if (!result.ok) throw new Error(result.message || '推送失败，请查看通知记录');
+  }
+  message.value = test ? '测试通知已发送' : '通知设置已保存';
+}
+async function update(rule: NotificationRule, enabled: boolean, advance_minutes = rule.advance_minutes) {
+  await api.notifications.updateRule(rule.id, { enabled, advance_minutes });
+  Object.assign(rule, { enabled, advance_minutes });
+}
+async function changeMinutes(rule: NotificationRule, event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (input.reportValidity()) await act(() => update(rule, rule.enabled, input.valueAsNumber));
+  input.value = String(rule.advance_minutes);
 }
 </script>
 <template>
-  <Card><CardHeader><CardTitle>Bark 通知</CardTitle></CardHeader><CardContent class="space-y-5">
-    <p v-if="error || loadError" role="alert" class="error-box">{{ error || loadError }}</p><p v-if="message" role="status" class="success-box">{{ message }}</p>
-    <form class="space-y-5" @submit.prevent="act(save)"><div class="flex items-center gap-3"><Switch id="bark-enabled" v-model="form.enabled" /><label for="bark-enabled" class="text-sm">启用推送</label></div><div class="grid gap-5 sm:grid-cols-2"><div class="field"><label for="bark-url">服务器地址</label><Input id="bark-url" v-model="form.server_url" type="url" required /></div><div class="field"><label for="bark-key">设备密钥</label><Input id="bark-key" v-model="form.device_key" type="password" autocomplete="off" :required="form.enabled && !hasKey" :placeholder="hasKey ? '留空保留已保存密钥' : ''" /></div></div><div class="flex gap-3"><Button type="submit" :disabled="busy || channelId === null">保存通知设置</Button><Button variant="outline" type="button" :disabled="busy || channelId === null" @click="act(async () => { await save(); const result = await api.notifications.test(channelId!); if (!result.ok) throw new Error(result.message || '推送失败'); message = '测试通知已发送'; })">测试推送</Button></div></form>
-    <div class="border-t pt-3"><div v-for="rule in rules" :key="rule.id" class="data-row gap-4"><div class="flex-1"><label :for="`rule-${rule.id}`" class="text-sm">{{ rule.description || rule.event_type }}</label></div><div v-if="['signup_reminder', 'signin_reminder', 'signout_reminder'].includes(rule.event_type)" class="flex items-center gap-2 text-sm"><Input :model-value="rule.advance_minutes" type="number" min="0" max="180" :aria-label="`${rule.description}提前分钟`" class="w-20" :disabled="busy" @change="(event: Event) => act(async () => { const value = Number((event.target as HTMLInputElement).value); await api.notifications.updateRule(rule.id, { enabled: rule.enabled, advance_minutes: value }); rule.advance_minutes = value; })" /><span class="text-muted-foreground">分钟前</span></div><Switch :id="`rule-${rule.id}`" :model-value="rule.enabled" :disabled="busy" @update:model-value="value => act(async () => { await api.notifications.updateRule(rule.id, { enabled: value, advance_minutes: rule.advance_minutes }); rule.enabled = value; })" /></div></div>
-  </CardContent></Card>
+  <Card>
+    <CardHeader><CardTitle>Bark 通知</CardTitle></CardHeader>
+    <CardContent class="space-y-5">
+      <p v-if="error" role="alert" class="error-box">{{ error }}</p>
+      <Button v-if="!channelId && !busy" variant="outline" @click="act(load)">重新获取通知设置</Button>
+      <form v-if="channelId" class="space-y-5" @submit.prevent="act(() => save($event))">
+        <div class="row">
+          <label for="bark-enabled" class="text-sm">启用推送</label>
+          <Switch id="bark-enabled" v-model="form.enabled" :disabled="busy" />
+        </div>
+        <div class="grid gap-4 sm:grid-cols-2">
+          <div class="field">
+            <label for="bark-url">服务器地址</label>
+            <Input id="bark-url" v-model="form.server_url" type="url" required :disabled="busy" />
+          </div>
+          <div class="field">
+            <label for="bark-key">设备密钥</label>
+            <Input
+              id="bark-key"
+              v-model="form.device_key"
+              type="password"
+              autocomplete="off"
+              :disabled="busy"
+              :required="form.enabled && !hasKey"
+              :placeholder="hasKey ? '留空保留已保存密钥' : ''"
+            />
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <Button type="submit" :disabled="busy">保存通知设置</Button>
+          <Button id="test-bark" variant="outline" type="submit" :disabled="busy || !form.enabled">
+            测试推送
+          </Button>
+        </div>
+        <p v-if="message" role="status" class="success-box">{{ message }}</p>
+      </form>
+      <div v-if="rules.length" class="border-t pt-5">
+        <h4 class="font-semibold">通知规则</h4>
+        <div
+          v-for="rule in rules"
+          :key="rule.id"
+          class="grid items-center grid-cols-[1fr_auto] sm:grid-cols-[1fr_auto_auto] gap-x-5 gap-y-2 text-sm py-3 border-b last:border-0 last:pb-0"
+        >
+          <label :for="`rule-${rule.id}`">{{ rule.description || rule.event_type }}</label>
+          <label
+            v-if="timedRules.includes(rule.event_type)"
+            class="row justify-start gap-2 row-start-2 col-span-2 sm:row-start-1 sm:col-start-2 sm:col-span-1 text-muted-foreground"
+          >
+            提前
+            <input
+              type="number"
+              class="compact-input w-20"
+              required
+              min="0"
+              max="180"
+              :value="rule.advance_minutes"
+              :aria-label="`${rule.description}提前分钟`"
+              :disabled="busy || !rule.enabled"
+              @change="changeMinutes(rule, $event)"
+            />
+            分钟
+          </label>
+          <Switch
+            :id="`rule-${rule.id}`"
+            class="col-start-2 sm:col-start-3 row-start-1"
+            :model-value="rule.enabled"
+            :disabled="busy"
+            @update:model-value="(value) => act(() => update(rule, value))"
+          />
+        </div>
+      </div>
+    </CardContent>
+  </Card>
 </template>

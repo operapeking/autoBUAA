@@ -38,7 +38,7 @@ def run_migrations(db_url: str) -> None:
 
 
 def seed_defaults(session: Session) -> None:
-    """Insert missing default rows and drop notification rules no longer defined in code."""
+    """Insert missing default rows without modifying existing settings."""
     if session.get(SystemSetting, "network_mode") is None:
         session.add(SystemSetting(key="network_mode", value_json=DEFAULT_NETWORK_MODE))
 
@@ -61,13 +61,7 @@ def seed_defaults(session: Session) -> None:
         session.add(channel)
         session.flush()
 
-    defined = {(event_type, module) for event_type, module, _ in DEFAULT_RULES}
-    existing = {}
-    for rule in session.query(NotificationRule).all():
-        if (rule.event_type, rule.module) in defined:
-            existing[(rule.event_type, rule.module)] = rule
-        else:
-            session.delete(rule)
+    existing = set(session.query(NotificationRule.event_type, NotificationRule.module))
     for event_type, module, advance_minutes in DEFAULT_RULES:
         if (event_type, module) not in existing:
             session.add(

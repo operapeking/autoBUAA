@@ -58,7 +58,7 @@ def update_module(
             )
         except ValidationError as exc:
             raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY, exc.errors(include_context=False)
+                status.HTTP_422_UNPROCESSABLE_CONTENT, exc.errors(include_context=False)
             ) from exc
         if mod.config_json != config or mod.enabled != payload.enabled:
             mod.enabled = payload.enabled

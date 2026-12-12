@@ -10,6 +10,7 @@ from app.buaa.boya import (
     infer_course_campus,
     parse_boya_dt,
     parse_course,
+    parse_sign_window,
     resolve_sign_coordinates,
 )
 from app.container import AppContainer
@@ -94,6 +95,9 @@ def list_courses(container: AppContainer = Depends(require_admin)) -> dict[str, 
         ):
             continue
         select_start = parse_boya_dt(r.select_start)
+        sign_cfg = r.sign_config_json or {}
+        signin_start, signin_end = parse_sign_window(sign_cfg, 1)
+        signout_start, signout_end = parse_sign_window(sign_cfg, 2)
         items.append(
             {
                 "course_id": r.course_id,
@@ -117,6 +121,10 @@ def list_courses(container: AppContainer = Depends(require_admin)) -> dict[str, 
                 "campus": r.campus,
                 "resolved_campus": course.resolved_campus,
                 "is_preview": bool(select_start and now_sh < select_start),
+                "signin_start": format_shanghai_iso(signin_start),
+                "signin_end": format_shanghai_iso(signin_end),
+                "signout_start": format_shanghai_iso(signout_start),
+                "signout_end": format_shanghai_iso(signout_end),
                 "signin_done": r.checkin not in (None, 0)
                 or f"boya:sign:{r.course_id}" in completed,
                 "signout_done": r.pass_status == 1
@@ -255,9 +263,7 @@ async def sign_course(
                         status.HTTP_400_BAD_REQUEST, "课程需要已选且支持自主签到"
                     )
                 sign_cfg = dict(course.sign_config_json or {})
-            prefix = "sign" if sign_type == 1 else "signOut"
-            start = parse_boya_dt(sign_cfg.get(f"{prefix}StartDate"))
-            end = parse_boya_dt(sign_cfg.get(f"{prefix}EndDate"))
+            start, end = parse_sign_window(sign_cfg, sign_type)
             if (
                 not start
                 or not end

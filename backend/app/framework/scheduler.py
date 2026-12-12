@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from app.core.time import Clock, default_clock, ensure_utc
-from app.db.models import CampusAccount, ModuleConfig, TaskExecution, TaskSchedule
+from app.db.models import TaskExecution, TaskSchedule
 from app.framework.tasks import TaskContext, TaskRegistry, TaskResult, upsert_stage
 from app.framework.triggers import compute_deadline, compute_next_run
 from app.notifications.service import NotificationDispatcher, publish_event
@@ -18,15 +18,7 @@ logger = logging.getLogger(__name__)
 QUERY_RETRY_DELAYS = (5, 15, 45)
 ACTIVE_STATUSES = ("pending", "running", "waiting", "pending_confirm")
 TERMINAL_STATUSES = {"succeeded", "failed", "expired", "skipped", "cancelled"}
-AUTO_SIGN_TASKS = {"boya.auto_signin", "boya.auto_signout"}
 EXPIRED_SUMMARY = "已超过任务有效时间"
-
-MODULE_NAMES = {
-    "classroom": "课堂签到",
-    "boya": "博雅课程",
-    "ygdk": "阳光打卡",
-    "td": "体能锻炼",
-}
 
 
 class UnifiedScheduler:
@@ -40,18 +32,20 @@ class UnifiedScheduler:
         clock: Clock | None = None,
         concurrency: int = 4,
         poll_seconds: float = 1.0,
+        blocking_reason: Callable[[Session, str, str], str | None] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.registry = registry
         self.notification_dispatcher = notification_dispatcher
         self.clock = clock or default_clock
         self.poll_seconds = poll_seconds
+        self.blocking_reason = blocking_reason
 
         self._semaphore = asyncio.Semaphore(max(1, concurrency))
         self._module_locks: dict[str, asyncio.Lock] = {}
         self._runner: asyncio.Task[None] | None = None
         self._tick_lock = asyncio.Lock()
-        self._inflight: set[asyncio.Task[Any]] = set()
+        self._inflight: dict[int, asyncio.Task[None]] = {}
         self.last_heartbeat_at: datetime | None = None
 
     def module_lock(self, module: str) -> asyncio.Lock:
@@ -80,7 +74,7 @@ class UnifiedScheduler:
             await asyncio.gather(self._runner, return_exceptions=True)
             self._runner = None
         if self._inflight:
-            await asyncio.gather(*list(self._inflight), return_exceptions=True)
+            await asyncio.gather(*self._inflight.values(), return_exceptions=True)
 
     def _publish_failure(self, session: Session, ex: TaskExecution) -> None:
         sched = session.get(TaskSchedule, ex.schedule_id) if ex.schedule_id else None
@@ -167,29 +161,13 @@ class UnifiedScheduler:
     def _check_module_blocking(
         self, session: Session, task_type: str, module: str
     ) -> str | None:
-        if module == "system":
-            return None
         if task_type not in self.registry:
             return "任务类型不可用"
-
-        mod_cfg = session.get(ModuleConfig, module)
-        if mod_cfg is not None:
-            if not mod_cfg.enabled:
-                return f"{MODULE_NAMES.get(module, module)}模块未启用"
-            if task_type in AUTO_SIGN_TASKS and not mod_cfg.config_json.get(
-                "auto_sign", True
-            ):
-                return "自动签到已关闭"
-
-        account = session.query(CampusAccount).first()
-        if account is not None:
-            if not account.enabled:
-                return "校园账号已停用"
-            if not account.student_id or not account.encrypted_password:
-                return "校园账号尚未配置"
-            if account.auth_status == "captcha_required":
-                return "统一认证需要输入验证码，已暂停业务任务"
-        return None
+        return (
+            self.blocking_reason(session, task_type, module)
+            if self.blocking_reason
+            else None
+        )
 
     async def tick(self, wait_for_completion: bool = False) -> int:
         """Single scheduler cycle: claim due schedules/executions and dispatch notifications."""
@@ -228,7 +206,7 @@ class UnifiedScheduler:
                     .all()
                 )
                 for ex in due_retries:
-                    if ex.id in claimed_ids:
+                    if ex.id in claimed_ids or ex.id in self._inflight:
                         continue
                     if ex.deadline_at and now_utc >= ex.deadline_at:
                         self._expire_execution(session, ex, now_utc)
@@ -256,8 +234,10 @@ class UnifiedScheduler:
             else:
                 for eid in claimed_ids:
                     task = asyncio.create_task(self.execute_one(eid))
-                    self._inflight.add(task)
-                    task.add_done_callback(self._inflight.discard)
+                    self._inflight[eid] = task
+                    task.add_done_callback(
+                        lambda _, key=eid: self._inflight.pop(key, None)
+                    )
 
             await self.notification_dispatcher.dispatch_due_events()
             return len(claimed_ids)
@@ -345,7 +325,11 @@ class UnifiedScheduler:
             now_utc = self.clock.now_utc()
             with self.session_factory() as session:
                 ex = session.get(TaskExecution, execution_id)
-                if ex is None or ex.status in TERMINAL_STATUSES:
+                if (
+                    ex is None
+                    or ex.status in TERMINAL_STATUSES
+                    or ex.status == "running"
+                ):
                     return
                 if ex.deadline_at and now_utc >= ex.deadline_at:
                     self._expire_execution(session, ex, now_utc)
@@ -379,7 +363,7 @@ class UnifiedScheduler:
             async with self.module_lock(ctx.module):
                 with self.session_factory() as session:
                     current = session.get(TaskExecution, execution_id)
-                    if current is None or current.status == "cancelled":
+                    if current is None or current.status != "running":
                         return
                     schedule = (
                         session.get(TaskSchedule, ctx.schedule_id)
@@ -390,12 +374,21 @@ class UnifiedScheduler:
                         session, ctx.task_type, ctx.module
                     )
                     if blocked or (
-                        schedule and schedule.status in {"paused", "cancelled"}
+                        schedule
+                        and (
+                            schedule.status != "enabled"
+                            or schedule.version != current.schedule_version
+                        )
                     ):
                         current.status = "cancelled"
                         current.finished_at = self.clock.now_utc()
                         current.result_summary = blocked or "计划已停止"
                         current.next_retry_at = current.resume_at = None
+                        session.commit()
+                        return
+                    now_utc = self.clock.now_utc()
+                    if current.deadline_at and now_utc >= current.deadline_at:
+                        self._expire_execution(session, current, now_utc)
                         session.commit()
                         return
                 reg = self.registry.get(ctx.task_type)
@@ -435,6 +428,16 @@ class UnifiedScheduler:
             sched = (
                 session.get(TaskSchedule, ex.schedule_id) if ex.schedule_id else None
             )
+
+            if sched and (
+                sched.version != ex.schedule_version
+                or sched.status in {"paused", "cancelled"}
+            ):
+                ex.status = "cancelled"
+                ex.finished_at = now_utc
+                ex.next_retry_at = ex.resume_at = None
+                session.commit()
+                return
 
             if result.next_stage:
                 ex.stage = result.next_stage

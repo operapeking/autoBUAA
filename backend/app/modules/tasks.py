@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable
 from app.buaa.boya import (
     BoyaClient,
     parse_boya_dt,
+    parse_sign_window,
     resolve_semester_window,
     resolve_sign_coordinates,
 )
@@ -272,9 +273,7 @@ def register_all_tasks(registry: TaskRegistry, session_mgr: BuaaSessionManager) 
                 course.sign_config
                 or (await client.query_course_detail(params.course_id)).sign_config
             )
-            prefix = "sign" if sign_type == 1 else "signOut"
-            start = parse_boya_dt(sign_cfg.get(f"{prefix}StartDate"))
-            end = parse_boya_dt(sign_cfg.get(f"{prefix}EndDate"))
+            start, end = parse_sign_window(sign_cfg, sign_type)
             now = ctx.clock.now_shanghai()
             if not start or not end or now >= end:
                 return TaskResult(

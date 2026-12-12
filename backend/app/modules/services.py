@@ -11,6 +11,7 @@ from app.buaa.boya import (
     course_matches_campus,
     infer_course_campus,
     parse_boya_dt,
+    parse_sign_window,
     resolve_semester_window,
 )
 from app.buaa.classroom import ClassroomClient, ClassroomCourse
@@ -35,7 +36,6 @@ from app.modules.automation import RESERVATION_TASK
 from app.notifications.service import (
     expire_events,
     publish_event,
-    render_notification_text,
 )
 from sqlalchemy.orm import Session
 
@@ -61,6 +61,10 @@ class CourseRefresh:
         self.registry = registry
         self.module = module
         self.clock = clock
+        self._rules = {
+            rule.event_type: rule
+            for rule in session.query(NotificationRule).filter_by(module=module)
+        }
         self._window_keys: set[str] = set()
         self._reminder_keys: set[str] = set()
 
@@ -70,37 +74,34 @@ class CourseRefresh:
         event_type: str,
         event_key: str,
         payload: dict[str, Any],
-        send_at: datetime,
+        starts_at: datetime,
         expires_at: datetime,
     ) -> None:
         """Publish a reminder, reviving an unsent one whose course time moved."""
-        self._reminder_keys.add(event_key)
-        existing = (
-            self.session.query(NotificationEvent).filter_by(event_key=event_key).first()
+        rule = self._rules.get(event_type)
+        if rule and not rule.enabled:
+            return
+        advance = (
+            rule.advance_minutes
+            if rule
+            else (5 if event_type == "signup_reminder" else 15)
         )
-        if existing is None:
-            publish_event(
-                self.session,
-                event_type=event_type,
-                event_key=event_key,
-                module=self.module,
-                payload=payload,
-                send_at=send_at,
-                expires_at=expires_at,
-                clock=self.clock,
-            )
+        send_at = (starts_at - timedelta(minutes=advance)).astimezone(UTC_TZ)
+        if send_at >= expires_at:
             return
-        if existing.attempts or existing.status not in {"pending", "expired"}:
-            return
-        send_at = max(self.clock.now_utc(), send_at)
-        if expires_at > send_at:
-            existing.status = "pending"
-            existing.next_retry_at = send_at
-            existing.expires_at = expires_at
-            existing.title, existing.body = render_notification_text(
-                event_type, self.module, payload
-            )
-            existing.payload_json = payload
+        self._reminder_keys.add(event_key)
+        publish_event(
+            self.session,
+            event_type=event_type,
+            event_key=event_key,
+            module=self.module,
+            payload=payload,
+            send_at=send_at,
+            expires_at=expires_at,
+            clock=self.clock,
+            bypass_rule_check=rule is not None,
+            reschedule_unsent=True,
+        )
 
     def plan_window(
         self,
@@ -196,17 +197,6 @@ def mark_module_error(
         session.commit()
 
 
-def _reminder_advance(
-    session: Session, event_type: str, module: str, default: int
-) -> timedelta:
-    rule = (
-        session.query(NotificationRule)
-        .filter_by(event_type=event_type, module=module)
-        .first()
-    )
-    return timedelta(minutes=max(0, rule.advance_minutes) if rule else default)
-
-
 def parse_classroom_dt(value: str, date_str: str) -> datetime | None:
     text = (value or "").strip()
     if not text:
@@ -222,8 +212,13 @@ def parse_classroom_dt(value: str, date_str: str) -> datetime | None:
         except ValueError:
             continue
     if len(text) in (5, 8) and ":" in text:
-        day = datetime.strptime(date_str, "%Y%m%d").date()
-        tod = datetime.strptime(text, "%H:%M:%S" if len(text) == 8 else "%H:%M").time()
+        try:
+            day = datetime.strptime(date_str, "%Y%m%d").date()
+            tod = datetime.strptime(
+                text, "%H:%M:%S" if len(text) == 8 else "%H:%M"
+            ).time()
+        except ValueError:
+            return None
         return datetime.combine(day, tod, tzinfo=SHANGHAI_TZ)
     return None
 
@@ -236,10 +231,7 @@ async def sync_classroom_today(
 ) -> list[ClassroomCourse]:
     now_sh = clock.now_shanghai()
     date_str = now_sh.strftime("%Y%m%d")
-    with session_factory() as session:
-        network_mode = get_network_mode(session)
-        mod = session.get(ModuleConfig, "classroom")
-        enabled = mod.enabled
+    network_mode = read_network_mode(session_factory)
 
     courses = await ClassroomClient(session_mgr, network_mode).get_today_courses(
         date_str
@@ -248,7 +240,7 @@ async def sync_classroom_today(
 
     with session_factory() as session:
         refresh = CourseRefresh(session, registry, "classroom", clock)
-        advance = _reminder_advance(session, "signin_reminder", "classroom", 15)
+        enabled = session.get(ModuleConfig, "classroom").enabled
         session.query(ClassroomCourseCache).filter_by(course_date=date_str).delete()
         for c in courses:
             cached = ClassroomCourseCache(
@@ -277,7 +269,7 @@ async def sync_classroom_today(
                         "course_name": c.course_name,
                         "message": f"上课时间 {begin_sh:%H:%M} ~ {end_sh:%H:%M}",
                     },
-                    send_at=(begin_sh - advance).astimezone(UTC_TZ),
+                    starts_at=begin_sh,
                     expires_at=end_sh.astimezone(UTC_TZ),
                 )
         refresh.finish()
@@ -366,14 +358,14 @@ async def sync_ygdk_progress(
 class _SignAction:
     action: str  # notification/task suffix: signin | signout
     label: str
-    config_prefix: str  # key prefix inside the platform sign config
+    sign_type: int
     key_prefix: str  # schedule business key prefix
     pending_checkins: tuple[int | None, ...]  # attendance codes meaning "not done yet"
 
 
 _SIGN_ACTIONS = (
-    _SignAction("signin", "签到", "sign", "sign", (None, 0)),
-    _SignAction("signout", "签退", "signOut", "signout", (None, 0, 5, 6)),
+    _SignAction("signin", "签到", 1, "sign", (None, 0)),
+    _SignAction("signout", "签退", 2, "signout", (None, 0, 5, 6)),
 )
 
 _CACHE_FIELDS = (
@@ -422,14 +414,14 @@ def _merge_chosen(
 
 
 def _remind_boya_signup(
-    refresh: CourseRefresh, c: BoyaCourseData, user_campus: str, advance: timedelta
+    refresh: CourseRefresh, c: BoyaCourseData, user_campus: str
 ) -> None:
     s_start = parse_boya_dt(c.select_start)
     s_end = parse_boya_dt(c.select_end)
-    now_utc = refresh.clock.now_utc()
     if (
         not s_start
         or not s_end
+        or s_start >= s_end
         or c.selected
         or refresh.clock.now_shanghai() >= s_end
         or (user_campus != "全部" and not course_matches_campus(c, user_campus))
@@ -437,7 +429,6 @@ def _remind_boya_signup(
     ):
         return
     s_end_utc = s_end.astimezone(UTC_TZ)
-    send_at = max(now_utc, (s_start - advance).astimezone(UTC_TZ))
     campus = c.resolved_campus or infer_course_campus(c)
     refresh.remind(
         event_type="signup_reminder",
@@ -453,7 +444,7 @@ def _remind_boya_signup(
                 + f"\n选课: {s_start:%m-%d %H:%M} ~ {s_end:%m-%d %H:%M}"
             ),
         },
-        send_at=send_at if send_at < s_end_utc else now_utc,
+        starts_at=s_start,
         expires_at=s_end_utc,
     )
 
@@ -468,8 +459,7 @@ def _sync_boya_sign_windows(
         "signout": (c.course_end, None),
     }
     for spec in _SIGN_ACTIONS:
-        start = parse_boya_dt(cfg.get(f"{spec.config_prefix}StartDate"))
-        end = parse_boya_dt(cfg.get(f"{spec.config_prefix}EndDate"))
+        start, end = parse_sign_window(cfg, spec.sign_type)
         business_key = f"boya:{spec.key_prefix}:{c.course_id}"
         if c.checkin not in spec.pending_checkins or (
             end and refresh.window_completed(business_key, end)
@@ -484,10 +474,13 @@ def _sync_boya_sign_windows(
             reminder_end = reminder_start + timedelta(minutes=15)
         if reminder_start and reminder_end and now_sh < reminder_end:
             event_type = f"{spec.action}_reminder"
-            advance = _reminder_advance(refresh.session, event_type, "boya", 15)
+            start_key = (
+                cfg.get("signStartDate" if spec.sign_type == 1 else "signOutStartDate")
+                or course_time
+            )
             refresh.remind(
                 event_type=event_type,
-                event_key=f"boya:{spec.action}_rem:{c.course_id}:{cfg.get(f'{spec.config_prefix}StartDate') or course_time}",
+                event_key=f"boya:{spec.action}_rem:{c.course_id}:{start_key}",
                 payload={
                     "title": f"博雅{spec.label}提醒: {c.name}",
                     "course_name": c.name,
@@ -495,7 +488,7 @@ def _sync_boya_sign_windows(
                     if start and end
                     else f"课程{'开始' if spec.action == 'signin' else '结束'}时间 {reminder_start:%m-%d %H:%M}",
                 },
-                send_at=(reminder_start - advance).astimezone(UTC_TZ),
+                starts_at=reminder_start,
                 expires_at=reminder_end.astimezone(UTC_TZ),
             )
 
@@ -523,18 +516,7 @@ async def sync_boya_all(
     registry: TaskRegistry,
     clock: Clock,
 ) -> tuple[list[BoyaCourseData], list[BoyaCourseData], BoyaStatsData]:
-    with session_factory() as session:
-        network_mode = get_network_mode(session)
-        mod = session.get(ModuleConfig, "boya")
-        enabled = mod.enabled
-        auto_sign = bool(mod.config_json.get("auto_sign", True))
-        account = session.query(CampusAccount).first()
-        user_campus = (
-            (account.campus if account else "北京")
-            if mod.config_json.get("filter_by_campus", True)
-            else "全部"
-        )
-
+    network_mode = read_network_mode(session_factory)
     client = BoyaClient(session_mgr, network_mode)
     all_config = await client.get_all_config()
     sem_start, sem_end = resolve_semester_window(all_config, clock.now_shanghai())
@@ -545,14 +527,23 @@ async def sync_boya_all(
 
     with session_factory() as session:
         refresh = CourseRefresh(session, registry, "boya", clock)
-        signup_advance = _reminder_advance(session, "signup_reminder", "boya", 5)
+        mod = session.get(ModuleConfig, "boya")
+        enabled = mod.enabled
+        auto_sign = bool(mod.config_json.get("auto_sign", True))
+        account = session.query(CampusAccount).first()
+        user_campus = (
+            (account.campus if account else "北京")
+            if mod.config_json.get("filter_by_campus", True)
+            else "全部"
+        )
+
         merged = _merge_chosen(courses, chosen)
-        session.query(BoyaCourseCache).filter(
-            BoyaCourseCache.course_id.notin_(merged)
-        ).delete(synchronize_session=False)
+        cache = {row.course_id: row for row in session.query(BoyaCourseCache)}
+        for cid in cache.keys() - merged.keys():
+            session.delete(cache[cid])
 
         for cid, c in merged.items():
-            cached = session.get(BoyaCourseCache, cid)
+            cached = cache.get(cid)
             if cached is None:
                 cached = BoyaCourseCache(course_id=cid)
                 session.add(cached)
@@ -564,7 +555,7 @@ async def sync_boya_all(
 
             if not enabled:
                 continue
-            _remind_boya_signup(refresh, c, user_campus, signup_advance)
+            _remind_boya_signup(refresh, c, user_campus)
             if c.selected and c.pass_status != 1:
                 _sync_boya_sign_windows(refresh, c, auto_sign)
 

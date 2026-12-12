@@ -212,3 +212,62 @@ async def test_scheduler_window_stops_at_deadline_and_recovers_running(
     with container.session_factory() as session:
         ex = session.query(TaskExecution).filter_by(schedule_id=sched_id).first()
         assert ex is not None and ex.status == "expired"
+
+
+async def test_task_waiting_on_module_lock_expires_before_handler(tmp_path: Path):
+    import asyncio
+
+    container = _make_container(
+        tmp_path, datetime(2026, 11, 15, 10, tzinfo=SHANGHAI_TZ)
+    )
+    with container.session_factory() as session:
+        create_schedule(
+            session,
+            container.registry,
+            name="Deadline",
+            task_type="demo.echo",
+            parameters={"message": "late"},
+            trigger_type="once",
+            trigger_config={"run_at": "2026-11-15 10:00:00"},
+            clock=container.clock,
+        )
+        session.commit()
+    async with container.scheduler.module_lock("system"):
+        assert await container.scheduler.tick() == 1
+        await asyncio.sleep(0)
+        with container.session_factory() as session:
+            assert session.query(TaskExecution).one().status == "running"
+        container.clock.advance(301)
+    await container.scheduler.stop()
+    with container.session_factory() as session:
+        assert session.query(TaskExecution).one().status == "expired"
+
+
+async def test_queued_execution_claimed_once_across_ticks(tmp_path: Path):
+    import asyncio
+
+    container = _make_container(
+        tmp_path, datetime(2026, 11, 15, 10, tzinfo=SHANGHAI_TZ)
+    )
+    scheduler = container.scheduler
+    with container.session_factory() as session:
+        for n in range(6):
+            create_schedule(
+                session,
+                container.registry,
+                name=f"Queued {n}",
+                task_type="demo.echo",
+                parameters={"message": str(n)},
+                trigger_type="once",
+                trigger_config={"run_at": "2026-11-15 10:00:00"},
+                clock=container.clock,
+            )
+        session.commit()
+
+    async with scheduler.module_lock("system"):
+        assert await scheduler.tick() == 6
+        await asyncio.sleep(0)
+        assert await scheduler.tick() == 0
+    await scheduler.stop()
+    with container.session_factory() as session:
+        assert session.query(TaskExecution).filter_by(status="succeeded").count() == 6
