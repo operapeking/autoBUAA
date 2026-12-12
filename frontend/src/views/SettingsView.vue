@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { Label } from '@/components/ui/label';
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
+import { Alert } from '@/components/ui/alert';
 import { reactive, ref } from 'vue';
 import { api, type CampusOption, type NetworkMode } from '@/api/client';
 import { networkNames } from '@/lib/format';
@@ -48,7 +51,6 @@ async function saveAndLogin() {
   await api.account.update({
     student_id: form.student_id,
     campus: form.campus,
-    enabled: true,
     password: form.password || undefined,
   });
   await api.network.set(form.network_mode);
@@ -66,10 +68,10 @@ const authNames: Record<string, string> = {
 };
 </script>
 <template>
-  <div class="page-stack">
-    <header><h1>设置</h1></header>
-    <p v-if="error || loadError" role="alert" class="error-box">{{ error || loadError }}</p>
-    <p v-if="message" role="status" class="success-box">{{ message }}</p>
+  <div class="grid gap-4 md:gap-6">
+    <header><h1 class="text-2xl font-semibold tracking-tight md:text-[1.75rem]">设置</h1></header>
+    <Alert v-if="error || loadError" variant="destructive">{{ error || loadError }}</Alert>
+    <Alert v-if="message" role="status">{{ message }}</Alert>
     <Card>
       <CardHeader>
         <CardTitle>
@@ -82,12 +84,12 @@ const authNames: Record<string, string> = {
       <CardContent>
         <form class="space-y-5" @submit.prevent="act(saveAndLogin)">
           <div class="grid gap-5 sm:grid-cols-2">
-            <div class="field">
-              <label for="student">学号</label>
+            <div class="grid gap-2">
+              <Label for="student">学号</Label>
               <Input id="student" v-model="form.student_id" required autocomplete="username" />
             </div>
-            <div class="field">
-              <label for="campus-password">统一认证密码</label>
+            <div class="grid gap-2">
+              <Label for="campus-password">统一认证密码</Label>
               <Input
                 id="campus-password"
                 v-model="form.password"
@@ -97,20 +99,22 @@ const authNames: Record<string, string> = {
                 :placeholder="account?.has_password ? '留空保留已保存密码' : ''"
               />
             </div>
-            <div class="field">
-              <label for="campus">校区</label>
-              <select id="campus" v-model="form.campus">
-                <option value="北京">北京（学院路与沙河）</option>
-                <option value="学院路">学院路</option>
-                <option value="沙河">沙河</option>
-                <option value="杭州">杭州</option>
-              </select>
+            <div class="grid gap-2 [&>[data-slot=native-select-wrapper]]:w-full">
+              <Label for="campus">校区</Label>
+              <NativeSelect id="campus" v-model="form.campus">
+                <NativeSelectOption value="北京">北京（学院路与沙河）</NativeSelectOption>
+                <NativeSelectOption value="学院路">学院路</NativeSelectOption>
+                <NativeSelectOption value="沙河">沙河</NativeSelectOption>
+                <NativeSelectOption value="杭州">杭州</NativeSelectOption>
+              </NativeSelect>
             </div>
-            <div class="field">
-              <label for="network">网络连接</label>
-              <select id="network" v-model="form.network_mode">
-                <option v-for="(name, mode) in networkNames" :key="mode" :value="mode">{{ name }}</option>
-              </select>
+            <div class="grid gap-2 [&>[data-slot=native-select-wrapper]]:w-full">
+              <Label for="network">网络连接</Label>
+              <NativeSelect id="network" v-model="form.network_mode">
+                <NativeSelectOption v-for="(name, mode) in networkNames" :key="mode" :value="mode">
+                  {{ name }}
+                </NativeSelectOption>
+              </NativeSelect>
             </div>
           </div>
           <p v-if="account?.auth_error" class="text-sm text-destructive">{{ account.auth_error }}</p>
@@ -136,8 +140,8 @@ const authNames: Record<string, string> = {
     <Card>
       <CardHeader><CardTitle>管理员密码</CardTitle></CardHeader>
       <CardContent>
-        <p v-if="admin.error.value" role="alert" class="error-box mb-4">{{ admin.error.value }}</p>
-        <p v-if="admin.message.value" role="status" class="success-box mb-4">{{ admin.message.value }}</p>
+        <Alert v-if="admin.error.value" variant="destructive" class="mb-4">{{ admin.error.value }}</Alert>
+        <Alert v-if="admin.message.value" role="status" class="mb-4">{{ admin.message.value }}</Alert>
         <form class="flex flex-wrap gap-3" @submit.prevent="admin.act(changePassword)">
           <Input
             v-model="passwords.old"

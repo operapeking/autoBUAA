@@ -3,9 +3,9 @@ import { ref, watch } from 'vue';
 import type { ClassroomCourse } from '@/api/client';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
+import { Card, CardAction, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import ClassroomQr from './ClassroomQr.vue';
-import Icon from './Icon.vue';
+import { CalendarCheckIcon, QrCodeIcon } from '@lucide/vue';
 
 const props = defineProps<{ courses: ClassroomCourse[]; busy: boolean }>();
 defineEmits<{ signed: [] }>();
@@ -23,16 +23,14 @@ function time(value: string) {
 <template>
   <Card>
     <CardHeader>
-      <div class="row">
-        <CardTitle>今日课程</CardTitle>
-        <span v-if="courses.length" class="text-sm text-muted-foreground">
-          已签到 {{ courses.filter((c) => c.signed).length }} / {{ courses.length }}
-        </span>
-      </div>
+      <CardTitle>今日课程</CardTitle>
+      <CardAction v-if="courses.length" class="text-sm text-muted-foreground">
+        已签到 {{ courses.filter((c) => c.signed).length }} / {{ courses.length }}
+      </CardAction>
     </CardHeader>
     <CardContent>
-      <div v-if="!courses.length" class="empty-state">
-        <Icon name="classroom" class="mx-auto mb-3 size-9 text-primary" />
+      <div v-if="!courses.length" class="py-10 text-center text-sm text-muted-foreground">
+        <CalendarCheckIcon class="mx-auto mb-3 size-9 text-primary" />
         今日暂无课程
       </div>
       <article
@@ -57,7 +55,7 @@ function time(value: string) {
             :aria-expanded="open === course.course_sched_id"
             @click="open = open === course.course_sched_id ? '' : course.course_sched_id"
           >
-            <Icon name="qr" />
+            <QrCodeIcon />
             <span>{{ open === course.course_sched_id ? '收起二维码' : '扫码签到' }}</span>
           </Button>
         </div>

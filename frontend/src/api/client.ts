@@ -7,7 +7,6 @@ export type NetworkMode = 'direct' | 'webvpn' | 'vpn_buaa';
 export type CampusOption = '北京' | '学院路' | '沙河' | '杭州';
 export interface ModuleConfigItem {
   module: string;
-  enabled: boolean;
   config_json: Record<string, unknown>;
   health_status: string;
   last_error: string | null;
@@ -16,7 +15,6 @@ export interface ModuleConfigItem {
 export interface AccountInfo {
   student_id: string;
   campus: CampusOption;
-  enabled: boolean;
   has_password: boolean;
   auth_status: string;
   auth_error: string | null;
@@ -190,7 +188,7 @@ export const api = {
   },
   account: {
     get: () => request<AccountInfo>('/account'),
-    update: (payload: { student_id: string; campus: CampusOption; password?: string; enabled: boolean }) =>
+    update: (payload: { student_id: string; campus: CampusOption; password?: string }) =>
       put<AccountInfo>('/account', payload),
     login: () => post<{ ok: boolean; message?: string }>('/account/login'),
     submitCaptcha: (code: string) => post<{ ok: boolean; message?: string }>('/account/captcha', { code }),
@@ -201,8 +199,8 @@ export const api = {
   },
   modules: {
     list: () => request<ModuleConfigItem[]>('/modules'),
-    update: (module: string, payload: { enabled: boolean; config_json: Record<string, unknown> }) =>
-      put<ModuleConfigItem>(`/modules/${module}`, payload),
+    update: (module: string, config_json: Record<string, unknown>) =>
+      put<ModuleConfigItem>(`/modules/${module}`, { config_json }),
   },
   classroom: {
     sync: () => post('/classroom/sync'),

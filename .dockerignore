@@ -1,9 +1,7 @@
 .git
-.venv
-__pycache__
-*.pyc
-.pytest_cache
 data
+backend/target
+backend/data
 frontend/node_modules
 frontend/dist
 references

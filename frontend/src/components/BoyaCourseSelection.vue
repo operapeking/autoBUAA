@@ -4,7 +4,7 @@ import { useCourseTime } from '@/lib/boya';
 import type { BoyaCourse } from '@/api/client';
 import { formatTime } from '@/lib/format';
 import BoyaCourseDetails from './BoyaCourseDetails.vue';
-import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
+import { Card, CardAction, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 const props = defineProps<{ courses: BoyaCourse[]; busy: boolean }>();
 defineEmits<{ reserve: [id: number]; cancelReservation: [id: number]; select: [id: number] }>();
@@ -15,7 +15,7 @@ const rows = computed(() =>
     const end = Date.parse(course.select_end || '');
     const valid = start < end;
     const full = course.max_count !== null && course.current_count >= course.max_count;
-    const reserved = ['enabled', 'paused'].includes(course.reservation_status || '');
+    const reserved = course.reservation_status === 'enabled';
     const canReserve = valid && now.value < end;
     const canSelect = canReserve && now.value >= start && !full;
     const status = !valid
@@ -35,13 +35,11 @@ const rows = computed(() =>
 <template>
   <Card aria-labelledby="boya-selection-title">
     <CardHeader>
-      <div class="flex items-center justify-between gap-3">
-        <CardTitle id="boya-selection-title">选择课程</CardTitle>
-        <span class="text-sm text-muted-foreground">{{ courses.length }} 门</span>
-      </div>
+      <CardTitle id="boya-selection-title">选择课程</CardTitle>
+      <CardAction class="text-sm text-muted-foreground">{{ courses.length }} 门</CardAction>
     </CardHeader>
     <CardContent>
-      <p v-if="!courses.length" class="empty-state">暂无可选课程</p>
+      <p v-if="!courses.length" class="py-10 text-center text-sm text-muted-foreground">暂无可选课程</p>
       <article
         v-for="{ course, reserved, canReserve, canSelect, status, valid } in rows"
         :key="course.course_id"
@@ -56,7 +54,7 @@ const rows = computed(() =>
             </p>
             <p>报名人数 {{ course.current_count }} / {{ course.max_count ?? '不限' }}</p>
             <p v-if="reserved" class="text-primary">
-              {{ course.reservation_status === 'paused' ? '预约已暂停' : '已预约报名' }}
+              已预约报名
             </p>
           </div>
           <div class="flex flex-wrap gap-2">

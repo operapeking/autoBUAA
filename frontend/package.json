@@ -10,6 +10,7 @@
     "test": "vitest run --environment happy-dom"
   },
   "dependencies": {
+    "@lucide/vue": "^1.88.0",
     "@tailwindcss/vite": "^4.3.5",
     "@vueuse/core": "^15.0.0",
     "class-variance-authority": "^0.7.1",

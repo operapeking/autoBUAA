@@ -4,7 +4,7 @@ import type { BoyaCourse } from '@/api/client';
 import { formatTime } from '@/lib/format';
 import { useCourseTime, attendanceStatus, assessmentStatus } from '@/lib/boya';
 import BoyaCourseDetails from './BoyaCourseDetails.vue';
-import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
+import { Card, CardAction, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 const props = defineProps<{ courses: BoyaCourse[]; busy: boolean }>();
 const emit = defineEmits<{ sign: [id: number, type: 1 | 2]; drop: [chosenId: number] }>();
@@ -57,13 +57,11 @@ function drop(course: BoyaCourse) {
 <template>
   <Card aria-labelledby="boya-selected-title">
     <CardHeader>
-      <div class="flex items-center justify-between gap-3">
-        <CardTitle id="boya-selected-title">已选课程</CardTitle>
-        <span class="text-sm text-muted-foreground">{{ courses.length }} 门</span>
-      </div>
+      <CardTitle id="boya-selected-title">已选课程</CardTitle>
+      <CardAction class="text-sm text-muted-foreground">{{ courses.length }} 门</CardAction>
     </CardHeader>
     <CardContent>
-      <p v-if="!courses.length" class="empty-state">暂无已选课程</p>
+      <p v-if="!courses.length" class="py-10 text-center text-sm text-muted-foreground">暂无已选课程</p>
       <article
         v-for="{ course, actions, droppable } in rows"
         :key="course.course_id"

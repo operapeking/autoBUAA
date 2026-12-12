@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { ActivityIcon, BookOpenIcon, CalendarCheckIcon, RefreshCwIcon, SunIcon } from '@lucide/vue';
 import { api, type ModuleConfigItem } from '@/api/client';
 import { formatTime, moduleNames, campusDate } from '@/lib/format';
 import { useLive } from '@/composables/useLive';
@@ -9,15 +10,17 @@ import BoyaSelectedCourses from '@/components/BoyaSelectedCourses.vue';
 import BoyaCourseSelection from '@/components/BoyaCourseSelection.vue';
 import ClassroomCourses from '@/components/ClassroomCourses.vue';
 import ProgressMetric from '@/components/ProgressMetric.vue';
-import Icon from '@/components/Icon.vue';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
-import { Tabs, TabsContent } from '@/components/ui/tabs';
-import { TabsList, TabsTrigger } from 'reka-ui';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 const modules = ['classroom', 'boya', 'ygdk', 'td'] as const;
 type Module = (typeof modules)[number];
+const icons = { classroom: CalendarCheckIcon, boya: BookOpenIcon, ygdk: SunIcon, td: ActivityIcon };
 const tab = ref<Module>('classroom');
 const { data: settings, error: settingsError, refresh: loadSettings } = useLive(api.modules.list);
 const mod = computed(() => settings.value?.find((m) => m.module === tab.value));
@@ -52,8 +55,8 @@ const {
 watch(tab, () => {
   actionError.value = '';
 });
-function saveModule(item: ModuleConfigItem, config: Record<string, unknown>, enabled = item.enabled) {
-  return act(() => api.modules.update(item.module, { enabled, config_json: config }));
+function saveModule(item: ModuleConfigItem, config: Record<string, unknown>) {
+  return act(() => api.modules.update(item.module, config));
 }
 async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminder_time', event: Event) {
   const field = event.target as HTMLInputElement;
@@ -63,109 +66,100 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
 }
 const scheduleNames: Record<Module, string> = {
   classroom: '每小时更新课表并安排签到提醒',
-  boya: '每 10 分钟更新课程并执行预约',
-  ygdk: '每日查询进度并提醒打卡',
-  td: '每小时更新锻炼次数',
+  boya: '每小时更新课程，已预约课程在报名时段内每 10 分钟尝试报名',
+  ygdk: '每日在提醒时间查询进度',
+  td: '每日更新锻炼次数',
 };
 </script>
 <template>
-  <div class="page-stack">
-    <header class="row">
+  <div class="grid gap-4 md:gap-6">
+    <header class="flex items-center justify-between gap-3">
       <div>
-        <h1>校园事务</h1>
-        <p class="text-sm text-muted-foreground mt-1">{{ today }}</p>
+        <h1 class="text-2xl font-semibold tracking-tight md:text-[1.75rem]">校园事务</h1>
+        <p class="mt-1 text-sm text-muted-foreground">{{ today }}</p>
       </div>
       <Button variant="outline" :disabled="busy || loading" @click="act(api[tab].sync)">
-        <Icon name="refresh" :class="{ 'animate-spin': busy }" />
+        <RefreshCwIcon :class="{ 'animate-spin': busy }" />
         <span>{{ busy ? '处理中…' : '刷新状态' }}</span>
       </Button>
     </header>
     <Tabs v-model="tab" class="gap-4 sm:gap-5">
-      <TabsList class="module-tabs" aria-label="校园事务分类">
-        <TabsTrigger v-for="id in modules" :key="id" :value="id" :disabled="busy">
-          <Icon :name="id" />
+      <TabsList class="grid h-auto w-full grid-cols-4" aria-label="校园事务分类">
+        <TabsTrigger
+          v-for="id in modules"
+          :key="id"
+          :value="id"
+          :disabled="busy"
+          class="flex-col gap-1.5 py-2 text-[13px] sm:flex-row sm:text-sm"
+        >
+          <component :is="icons[id]" class="size-5" />
           <span>{{ id === 'classroom' ? '今日课堂' : moduleNames[id] }}</span>
         </TabsTrigger>
       </TabsList>
-      <div v-if="mod" class="module-options rounded-xl border bg-white py-3 px-4 sm:px-5">
-        <div class="row sm:mr-auto" :class="{ 'sm:flex-1': tab === 'classroom' }">
-          <div>
-            <label for="module-enabled" class="font-medium">{{ scheduleNames[tab] }}</label>
-            <p class="text-xs text-muted-foreground mt-1">
-              {{ mod.enabled ? '已启用' : '已停用' }}
-              <template v-if="mod.last_checked_at">
-                · {{ mod.last_error ? '最近尝试' : '更新于' }} {{ formatTime(mod.last_checked_at) }}
-              </template>
+      <Card v-if="mod" class="py-4">
+        <CardContent class="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-6">
+          <div class="sm:mr-auto">
+            <p class="font-medium">{{ scheduleNames[tab] }}</p>
+            <p v-if="mod.last_checked_at" class="mt-1 text-xs text-muted-foreground">
+              {{ mod.last_error ? '最近尝试' : '更新于' }} {{ formatTime(mod.last_checked_at) }}
             </p>
           </div>
-          <Switch
-            id="module-enabled"
-            :aria-label="`启用${moduleNames[tab]}`"
-            :model-value="mod.enabled"
-            :disabled="busy"
-            @update:model-value="(value) => saveModule(mod!, {}, value)"
-          />
-        </div>
-        <template v-if="tab === 'boya'">
-          <div class="row">
-            <label for="auto-sign">自动签到与签退</label>
-            <Switch
-              id="auto-sign"
-              aria-label="博雅课程自动签到"
-              :model-value="mod.config_json.auto_sign !== false"
-              :disabled="busy || !mod.enabled"
-              @update:model-value="(value) => saveModule(mod!, { auto_sign: value })"
-            />
-          </div>
-          <div class="row">
-            <label for="campus-filter">按照账号校区过滤</label>
-            <Switch
-              id="campus-filter"
-              aria-label="博雅课程按照校区过滤"
-              :model-value="mod.config_json.filter_by_campus !== false"
+          <template v-if="tab === 'boya'">
+            <div class="flex items-center justify-between gap-3">
+              <Label for="auto-sign">自动签到与签退</Label>
+              <Switch
+                id="auto-sign"
+                :model-value="mod.config_json.auto_sign !== false"
+                :disabled="busy"
+                @update:model-value="(value) => saveModule(mod!, { auto_sign: value })"
+              />
+            </div>
+            <div class="flex items-center justify-between gap-3">
+              <Label for="campus-filter">按照账号校区过滤</Label>
+              <Switch
+                id="campus-filter"
+                :model-value="mod.config_json.filter_by_campus !== false"
+                :disabled="busy"
+                @update:model-value="(value) => saveModule(mod!, { filter_by_campus: value })"
+              />
+            </div>
+          </template>
+          <div v-if="tab === 'ygdk'" class="flex items-center justify-between gap-3">
+            <Label for="reminder-time">每日提醒时间</Label>
+            <Input
+              id="reminder-time"
+              class="w-32"
+              type="time"
+              required
+              :model-value="String(mod.config_json.reminder_time ?? '')"
               :disabled="busy"
-              @update:model-value="(value) => saveModule(mod!, { filter_by_campus: value })"
+              @change="changeField(mod, 'reminder_time', $event)"
             />
           </div>
-        </template>
-        <div v-if="tab === 'ygdk'" class="row">
-          <label for="reminder-time">每日提醒时间</label>
-          <input
-            id="reminder-time"
-            class="compact-input"
-            type="time"
-            required
-            :value="mod.config_json.reminder_time"
-            :disabled="busy"
-            @change="changeField(mod, 'reminder_time', $event)"
-          />
-        </div>
-        <div v-if="tab === 'td'" class="row">
-          <label for="td-term-target">学期目标次数</label>
-          <input
-            id="td-term-target"
-            class="compact-input w-24"
-            type="number"
-            required
-            min="1"
-            max="10000"
-            step="1"
-            :value="mod.config_json.term_target"
-            :disabled="busy"
-            @change="changeField(mod, 'term_target', $event)"
-          />
-        </div>
-      </div>
-      <p v-if="actionError || settingsError || error || mod?.last_error" role="alert" class="error-box">
+          <div v-if="tab === 'td'" class="flex items-center justify-between gap-3">
+            <Label for="td-term-target">学期目标次数</Label>
+            <Input
+              id="td-term-target"
+              class="w-24"
+              type="number"
+              required
+              min="1"
+              max="10000"
+              step="1"
+              :model-value="String(mod.config_json.term_target ?? '')"
+              :disabled="busy"
+              @change="changeField(mod, 'term_target', $event)"
+            />
+          </div>
+        </CardContent>
+      </Card>
+      <Alert v-if="actionError || settingsError || error || mod?.last_error" variant="destructive">
         {{ actionError || settingsError || error || mod?.last_error }}
+      </Alert>
+      <p v-if="mod && !mod.last_checked_at && !actionError" class="text-sm text-muted-foreground">
+        首次使用请在设置中连接校园账号。
       </p>
-      <p
-        v-if="mod && !mod.last_checked_at && !mod.enabled && !actionError"
-        class="text-sm text-muted-foreground"
-      >
-        首次使用请在设置中连接校园账号，再刷新状态或启用自动更新。
-      </p>
-      <p v-if="loading" class="empty-state" role="status">正在获取校园事务…</p>
+      <p v-if="loading" class="py-10 text-center text-sm text-muted-foreground" role="status">正在获取校园事务…</p>
       <TabsContent value="classroom">
         <ClassroomCourses v-if="data?.classroom" :courses="data.classroom" :busy="busy" @signed="refresh" />
       </TabsContent>
@@ -207,8 +201,8 @@ const scheduleNames: Record<Module, string> = {
               <ProgressMetric label="本学期" :count="sunshine.term_count" :target="sunshine.term_target" />
               <ProgressMetric label="本周" :count="sunshine.week_count" :target="sunshine.week_target" />
             </div>
-            <p v-else class="empty-state">暂无打卡记录</p>
-            <p v-if="data.sunshine.synced_at && mod?.last_error" class="text-xs text-muted-foreground mt-5">
+            <p v-else class="py-10 text-center text-sm text-muted-foreground">暂无打卡记录</p>
+            <p v-if="data.sunshine.synced_at && mod?.last_error" class="mt-5 text-xs text-muted-foreground">
               数据更新于 {{ formatTime(data.sunshine.synced_at) }}
             </p>
           </CardContent>
@@ -221,12 +215,8 @@ const scheduleNames: Record<Module, string> = {
           </CardHeader>
           <CardContent>
             <template v-if="fitness">
-              <ProgressMetric
-                label="本学期 TD 合计"
-                :count="fitness.term_count"
-                :target="fitness.term_target"
-              />
-              <div class="grid grid-cols-3 gap-2 mt-6 text-sm">
+              <ProgressMetric label="本学期 TD 合计" :count="fitness.term_count" :target="fitness.term_target" />
+              <div class="mt-6 grid grid-cols-3 gap-2 text-sm">
                 <div
                   v-for="(count, label) in {
                     'TD 考勤机': fitness.attendance_count,
@@ -236,12 +226,14 @@ const scheduleNames: Record<Module, string> = {
                   :key="label"
                 >
                   <p class="text-muted-foreground">{{ label }}</p>
-                  <p class="text-xl font-semibold mt-2">{{ count ?? '—' }}</p>
+                  <p class="mt-2 text-xl font-semibold">{{ count ?? '—' }}</p>
                 </div>
               </div>
             </template>
-            <p v-if="fitness?.term_count == null" class="empty-state">当前学期暂无锻炼次数</p>
-            <p v-if="data.fitness.synced_at && mod?.last_error" class="text-xs text-muted-foreground mt-5">
+            <p v-if="fitness?.term_count == null" class="py-10 text-center text-sm text-muted-foreground">
+              当前学期暂无锻炼次数
+            </p>
+            <p v-if="data.fitness.synced_at && mod?.last_error" class="mt-5 text-xs text-muted-foreground">
               数据更新于 {{ formatTime(data.fitness.synced_at) }}
             </p>
           </CardContent>

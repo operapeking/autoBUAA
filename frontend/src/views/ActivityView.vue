@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
+import { Alert } from '@/components/ui/alert';
 import { computed, ref } from 'vue';
 import { api, type ExecutionItem, type NotificationEvent } from '@/api/client';
 import { taskNames, moduleNames, notificationStatusNames } from '@/lib/format';
@@ -54,13 +56,13 @@ function notificationText(event: NotificationEvent) {
 }
 </script>
 <template>
-  <div class="page-stack">
-    <header class="row">
-      <h1>执行记录</h1>
-      <select v-model="filter" class="compact-input" aria-label="筛选业务">
-        <option value="">全部业务</option>
-        <option v-for="(name, id) in moduleNames" :key="id" :value="id">{{ name }}</option>
-      </select>
+  <div class="grid gap-4 md:gap-6">
+    <header class="flex items-center justify-between gap-3">
+      <h1 class="text-2xl font-semibold tracking-tight md:text-[1.75rem]">执行记录</h1>
+      <NativeSelect v-model="filter" aria-label="筛选业务">
+        <NativeSelectOption value="">全部业务</NativeSelectOption>
+        <NativeSelectOption v-for="(name, id) in moduleNames" :key="id" :value="id">{{ name }}</NativeSelectOption>
+      </NativeSelect>
     </header>
     <Tabs v-model="tab" class="gap-4">
       <TabsList class="sm:w-fit" aria-label="记录分类">
@@ -68,12 +70,12 @@ function notificationText(event: NotificationEvent) {
           {{ name }}
         </TabsTrigger>
       </TabsList>
-      <p v-if="error" role="alert" class="error-box">{{ error }}</p>
-      <p v-if="loading" role="status" class="empty-state">正在获取记录…</p>
+      <Alert v-if="error" variant="destructive">{{ error }}</Alert>
+      <p v-if="loading" role="status" class="py-10 text-center text-sm text-muted-foreground">正在获取记录…</p>
       <TabsContent value="executions">
         <Card v-if="data?.executions" class="py-1 sm:py-2">
           <CardContent>
-            <p v-if="!data.executions.length" class="empty-state">暂无执行记录</p>
+            <p v-if="!data.executions.length" class="py-10 text-center text-sm text-muted-foreground">暂无执行记录</p>
             <ActivityRecord
               v-for="execution in data.executions"
               :key="execution.id"
@@ -89,7 +91,7 @@ function notificationText(event: NotificationEvent) {
       <TabsContent value="notifications">
         <Card v-if="data?.events" class="py-1 sm:py-2">
           <CardContent>
-            <p v-if="!data.events.length" class="empty-state">暂无通知</p>
+            <p v-if="!data.events.length" class="py-10 text-center text-sm text-muted-foreground">暂无通知</p>
             <ActivityRecord
               v-for="event in data.events"
               :key="event.id"
@@ -106,7 +108,7 @@ function notificationText(event: NotificationEvent) {
       <TabsContent value="schedules">
         <Card v-if="data?.schedules" class="py-1 sm:py-2">
           <CardContent>
-            <p v-if="!data.schedules.length" class="empty-state">暂无计划</p>
+            <p v-if="!data.schedules.length" class="py-10 text-center text-sm text-muted-foreground">暂无计划</p>
             <ActivityRecord
               v-for="schedule in data.schedules"
               :key="schedule.id"

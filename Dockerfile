@@ -6,37 +6,34 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim AS runtime
+FROM rust:1-alpine AS backend-builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache musl-dev
+WORKDIR /build
+COPY backend/Cargo.toml backend/Cargo.lock ./
+COPY backend/src ./src
+RUN cargo build --release --locked
 
-WORKDIR /app
+FROM alpine:3
 
-COPY pyproject.toml ./
-RUN python -c "import tomllib, subprocess, sys; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', *deps])"
-
-COPY backend ./backend
-COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
-
-RUN groupadd --gid 1000 autobuaa \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin autobuaa \
+RUN addgroup -g 1000 autobuaa \
+    && adduser -D -H -u 1000 -G autobuaa -s /sbin/nologin autobuaa \
     && mkdir -p /data \
-    && chown -R autobuaa:autobuaa /app /data
+    && chown autobuaa:autobuaa /data
+
+COPY --from=backend-builder /build/target/release/autobuaa /usr/local/bin/autobuaa
+COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
 ENV AUTOBUAA_DATA_DIR=/data \
     AUTOBUAA_FRONTEND_DIST_DIR=/app/frontend/dist \
-    TZ=Asia/Shanghai \
-    PYTHONPATH=/app/backend \
-    PYTHONUNBUFFERED=1
+    AUTOBUAA_BIND=0.0.0.0:8080
 
 VOLUME ["/data"]
 EXPOSE 8080
 
 USER autobuaa
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health', timeout=3)"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["autobuaa", "healthcheck"]
 
-CMD ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["autobuaa"]

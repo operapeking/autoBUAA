@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Label } from '@/components/ui/label';
+import { Alert } from '@/components/ui/alert';
 import { onMounted, reactive, ref } from 'vue';
 import { api, type NotificationRule } from '@/api/client';
 import { useAction } from '@/composables/useAction';
@@ -60,20 +62,20 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
   <Card>
     <CardHeader><CardTitle>Bark 通知</CardTitle></CardHeader>
     <CardContent class="space-y-5">
-      <p v-if="error" role="alert" class="error-box">{{ error }}</p>
+      <Alert v-if="error" variant="destructive">{{ error }}</Alert>
       <Button v-if="!channelId && !busy" variant="outline" @click="act(load)">重新获取通知设置</Button>
       <form v-if="channelId" class="space-y-5" @submit.prevent="act(() => save($event))">
-        <div class="row">
-          <label for="bark-enabled" class="text-sm">启用推送</label>
+        <div class="flex items-center justify-between gap-3">
+          <Label for="bark-enabled">启用推送</Label>
           <Switch id="bark-enabled" v-model="form.enabled" :disabled="busy" />
         </div>
         <div class="grid gap-4 sm:grid-cols-2">
-          <div class="field">
-            <label for="bark-url">服务器地址</label>
+          <div class="grid gap-2">
+            <Label for="bark-url">服务器地址</Label>
             <Input id="bark-url" v-model="form.server_url" type="url" required :disabled="busy" />
           </div>
-          <div class="field">
-            <label for="bark-key">设备密钥</label>
+          <div class="grid gap-2">
+            <Label for="bark-key">设备密钥</Label>
             <Input
               id="bark-key"
               v-model="form.device_key"
@@ -91,28 +93,28 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
             测试推送
           </Button>
         </div>
-        <p v-if="message" role="status" class="success-box">{{ message }}</p>
+        <Alert v-if="message" role="status">{{ message }}</Alert>
       </form>
       <div v-if="rules.length" class="border-t pt-5">
-        <h4 class="font-semibold">通知规则</h4>
+        <h4 class="font-semibold">提醒规则</h4>
         <div
           v-for="rule in rules"
           :key="rule.id"
           class="grid items-center grid-cols-[1fr_auto] sm:grid-cols-[1fr_auto_auto] gap-x-5 gap-y-2 text-sm py-3 border-b last:border-0 last:pb-0"
         >
-          <label :for="`rule-${rule.id}`">{{ rule.description || rule.event_type }}</label>
+          <Label :for="`rule-${rule.id}`">{{ rule.description || rule.event_type }}</Label>
           <label
             v-if="timedRules.includes(rule.event_type)"
-            class="row justify-start gap-2 row-start-2 col-span-2 sm:row-start-1 sm:col-start-2 sm:col-span-1 text-muted-foreground"
+            class="col-span-2 row-start-2 flex items-center gap-2 text-muted-foreground sm:col-span-1 sm:col-start-2 sm:row-start-1"
           >
             提前
-            <input
+            <Input
               type="number"
-              class="compact-input w-20"
+              class="w-20"
               required
               min="0"
               max="180"
-              :value="rule.advance_minutes"
+              :model-value="String(rule.advance_minutes)"
               :aria-label="`${rule.description}提前分钟`"
               :disabled="busy || !rule.enabled"
               @change="changeMinutes(rule, $event)"
