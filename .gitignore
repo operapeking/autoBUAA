@@ -1,9 +1,5 @@
 target/
-*.db
-*.sqlite
-*.sqlite3
 data/
 dist/
 node_modules/
-frontend/dist/
 .env

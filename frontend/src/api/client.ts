@@ -1,4 +1,3 @@
-export class ApiError extends Error {}
 export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
@@ -161,16 +160,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && !path.startsWith('/auth')) onUnauthorized?.();
-  if (!response.ok) {
-    const detail = data.detail;
-    const message =
-      typeof detail === 'string'
-        ? detail
-        : Array.isArray(detail)
-          ? detail.map((e: { msg: string }) => e.msg).join('；')
-          : detail?.message || `请求失败 (${response.status})`;
-    throw new ApiError(message);
-  }
+  if (!response.ok) throw new Error(data.detail || `请求失败 (${response.status})`);
   return data as T;
 }
 const put = <T>(path: string, payload: unknown) =>
