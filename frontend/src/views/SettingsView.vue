@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { Label } from '@/components/ui/label';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
-import { Alert } from '@/components/ui/alert';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { reactive, ref } from 'vue';
+import { toast } from 'vue-sonner';
 import { api, type CampusOption, type NetworkMode } from '@/api/client';
 import { networkNames } from '@/lib/format';
 import { useAction } from '@/composables/useAction';
@@ -33,19 +34,19 @@ const {
   initialized = true;
   return acc;
 });
-const { busy, error, message, act } = useAction(refresh);
+const { busy, act } = useAction(refresh);
 const admin = useAction();
 
 async function changePassword() {
   await api.auth.changePassword(passwords.old, passwords.next);
   passwords.old = passwords.next = '';
-  admin.message.value = '管理员密码已更新';
+  toast.success('管理员密码已更新');
 }
 async function submitCaptcha() {
   const result = await api.account.submitCaptcha(captcha.value);
   if (!result.ok) throw new Error(result.message || '验证码认证失败');
   captcha.value = '';
-  message.value = '校园账号已连接';
+  toast.success('校园账号已连接');
 }
 async function saveAndLogin() {
   await api.account.update({
@@ -56,7 +57,8 @@ async function saveAndLogin() {
   await api.network.set(form.network_mode);
   form.password = '';
   const result = await api.account.login();
-  message.value = result.ok ? '校园账号已连接' : result.message || '请输入验证码';
+  if (result.ok) toast.success('校园账号已连接');
+  else toast.warning(result.message || '请输入验证码');
 }
 const authNames: Record<string, string> = {
   authenticated: '已连接',
@@ -70,8 +72,7 @@ const authNames: Record<string, string> = {
 <template>
   <div class="grid gap-4 md:gap-6">
     <header><h1 class="text-2xl font-semibold tracking-tight md:text-[1.75rem]">设置</h1></header>
-    <Alert v-if="error || loadError" variant="destructive">{{ error || loadError }}</Alert>
-    <Alert v-if="message" role="status">{{ message }}</Alert>
+    <Alert v-if="loadError" variant="destructive"><AlertDescription>{{ loadError }}</AlertDescription></Alert>
     <Card>
       <CardHeader>
         <CardTitle>
@@ -140,8 +141,6 @@ const authNames: Record<string, string> = {
     <Card>
       <CardHeader><CardTitle>管理员密码</CardTitle></CardHeader>
       <CardContent>
-        <Alert v-if="admin.error.value" variant="destructive" class="mb-4">{{ admin.error.value }}</Alert>
-        <Alert v-if="admin.message.value" role="status" class="mb-4">{{ admin.message.value }}</Alert>
         <form class="flex flex-wrap gap-3" @submit.prevent="admin.act(changePassword)">
           <Input
             v-model="passwords.old"

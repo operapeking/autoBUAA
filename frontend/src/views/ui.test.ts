@@ -2,11 +2,13 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick, type Component } from 'vue';
 import { setImmediate } from 'node:timers';
 import QRCode from 'qrcode';
+import { toast } from 'vue-sonner';
 import { api, type AccountInfo, type ModuleConfigItem, type BoyaCourse, type ClassroomCourse } from '@/api/client';
 import CampusView from '@/views/CampusView.vue';
 import SettingsView from '@/views/SettingsView.vue';
 
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn() } }));
+vi.mock('vue-sonner', () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 
 vi.mock('@/api/client', async (original) => {
   const actual = await original<typeof import('@/api/client')>();
@@ -227,5 +229,16 @@ describe('设置', () => {
     expect(api.account.update).toHaveBeenCalledWith({ student_id: '23000001', campus: '沙河', password: 'draft-password' });
     expect(api.account.login).toHaveBeenCalledOnce();
     expect(element.querySelector<HTMLInputElement>('#campus-password')!.value).toBe('');
+    expect(toast.success).toHaveBeenCalledWith('校园账号已连接');
+  });
+
+  it('连接失败时弹出错误提示', async () => {
+    vi.mocked(api.account.login).mockRejectedValue(new Error('统一认证密码错误'));
+    const { element } = render(SettingsView);
+    await flush();
+    element.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flush();
+    expect(toast.error).toHaveBeenCalledWith('统一认证密码错误');
+    expect(element.textContent).not.toContain('统一认证密码错误');
   });
 });

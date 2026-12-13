@@ -2,8 +2,10 @@
 import { onMounted, ref } from 'vue';
 import { api, setUnauthorizedHandler, type AuthStatus } from '@/api/client';
 import { GraduationCapIcon, HistoryIcon, LayoutGridIcon, LogOutIcon, SlidersHorizontalIcon } from '@lucide/vue';
-import { Alert } from '@/components/ui/alert';
+import { toast } from 'vue-sonner';
+import 'vue-sonner/style.css';
 import { Button } from '@/components/ui/button';
+import { Toaster } from '@/components/ui/sonner';
 import AuthGate from './views/AuthGate.vue';
 import CampusView from './views/CampusView.vue';
 import ActivityView from './views/ActivityView.vue';
@@ -30,7 +32,6 @@ async function authenticate() {
 function signedOut() {
   auth.value = { initialized: true, authenticated: false };
   tab.value = 'campus';
-  error.value = '';
 }
 
 async function logout() {
@@ -38,7 +39,7 @@ async function logout() {
     await api.auth.logout();
     signedOut();
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '退出失败';
+    toast.error(err instanceof Error ? err.message : '退出失败');
   }
 }
 
@@ -93,10 +94,13 @@ onMounted(() => {
       </div>
     </header>
     <main class="mx-auto w-full max-w-6xl px-4 pt-5 pb-28 sm:px-7 md:py-9 lg:px-12">
-      <Alert v-if="error" variant="destructive" class="mb-5">{{ error }}</Alert>
       <CampusView v-if="tab === 'campus'" />
       <ActivityView v-else-if="tab === 'activity'" />
       <SettingsView v-else />
     </main>
   </template>
+  <Toaster
+    position="bottom-right"
+    :mobile-offset="auth?.authenticated ? { bottom: 'calc(5rem + env(safe-area-inset-bottom))' } : undefined"
+  />
 </template>

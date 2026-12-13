@@ -2,10 +2,10 @@
 import { ref } from 'vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Alert } from '@/components/ui/alert';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
-import { api, ApiError } from '@/api/client';
+import { api } from '@/api/client';
+import { useAction } from '@/composables/useAction';
 
 const props = defineProps<{
   initialized: boolean;
@@ -17,38 +17,16 @@ const emit = defineEmits<{
 
 const password = ref('');
 const confirmPassword = ref('');
-const loading = ref(false);
-const error = ref('');
+const { busy, act } = useAction();
 
-async function handleSubmit() {
-  error.value = '';
-  if (!password.value) {
-    error.value = '请输入管理员密码';
-    return;
-  }
+async function submit() {
+  if (!password.value) throw new Error('请输入管理员密码');
   if (!props.initialized) {
-    if (password.value.length < 6) {
-      error.value = '管理员密码至少 6 位';
-      return;
-    }
-    if (password.value !== confirmPassword.value) {
-      error.value = '两次输入的密码不一致';
-      return;
-    }
+    if (password.value.length < 6) throw new Error('管理员密码至少 6 位');
+    if (password.value !== confirmPassword.value) throw new Error('两次输入的密码不一致');
   }
-  loading.value = true;
-  try {
-    if (props.initialized) {
-      await api.auth.login(password.value);
-    } else {
-      await api.auth.setup(password.value);
-    }
-    emit('authenticated');
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.message : '认证失败';
-  } finally {
-    loading.value = false;
-  }
+  await (props.initialized ? api.auth.login(password.value) : api.auth.setup(password.value));
+  emit('authenticated');
 }
 </script>
 
@@ -60,8 +38,7 @@ async function handleSubmit() {
         <CardDescription>{{ initialized ? '登录校园事务助手' : '设置管理员密码（至少 6 位）' }}</CardDescription>
       </CardHeader>
       <CardContent>
-        <form class="grid gap-4" @submit.prevent="handleSubmit">
-          <Alert v-if="error" variant="destructive">{{ error }}</Alert>
+        <form class="grid gap-4" @submit.prevent="act(submit)">
           <div class="grid gap-2">
             <Label for="admin-pwd">管理员密码</Label>
             <Input
@@ -82,8 +59,8 @@ async function handleSubmit() {
               placeholder="再次输入密码"
             />
           </div>
-          <Button class="w-full" type="submit" :disabled="loading">
-            {{ loading ? '提交中...' : initialized ? '登录' : '完成初始化并登录' }}
+          <Button class="w-full" type="submit" :disabled="busy">
+            {{ busy ? '提交中...' : initialized ? '登录' : '完成初始化并登录' }}
           </Button>
         </form>
       </CardContent>

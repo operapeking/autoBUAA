@@ -11,20 +11,21 @@
   },
   "dependencies": {
     "@lucide/vue": "^1.88.0",
-    "@tailwindcss/vite": "^4.3.5",
     "@vueuse/core": "^15.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "qrcode": "^1.5.4",
     "reka-ui": "^2.11.0",
     "tailwind-merge": "^3.7.0",
-    "tailwindcss": "^4.3.5",
-    "vue": "^3.5.12"
+    "vue": "^3.5.12",
+    "vue-sonner": "~2.0.9"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
     "@types/qrcode": "^1.5.5",
     "@vitejs/plugin-vue": "^6.0.11",
     "happy-dom": "^21.0.4",
+    "tailwindcss": "^4.3.5",
     "typescript": "~5.9.3",
     "vite": "^8.3.8",
     "vitest": "^5.1.0",

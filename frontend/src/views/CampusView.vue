@@ -10,7 +10,7 @@ import BoyaSelectedCourses from '@/components/BoyaSelectedCourses.vue';
 import BoyaCourseSelection from '@/components/BoyaCourseSelection.vue';
 import ClassroomCourses from '@/components/ClassroomCourses.vue';
 import ProgressMetric from '@/components/ProgressMetric.vue';
-import { Alert } from '@/components/ui/alert';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -44,16 +44,8 @@ const today = ref(campusDate.format());
 watch(settings, () => {
   today.value = campusDate.format();
 });
-const {
-  busy,
-  error: actionError,
-  act,
-} = useAction(async () => {
+const { busy, act } = useAction(async () => {
   await Promise.all([loadSettings(), refresh()]);
-});
-
-watch(tab, () => {
-  actionError.value = '';
 });
 function saveModule(item: ModuleConfigItem, config: Record<string, unknown>) {
   return act(() => api.modules.update(item.module, config));
@@ -64,12 +56,6 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
     await saveModule(item, { [key]: key === 'term_target' ? field.valueAsNumber : field.value });
   field.value = String(settings.value?.find((m) => m.module === item.module)?.config_json[key] ?? '');
 }
-const scheduleNames: Record<Module, string> = {
-  classroom: '每小时更新课表并安排签到提醒',
-  boya: '每小时更新课程，已预约课程在报名时段内每 10 分钟尝试报名',
-  ygdk: '每日在提醒时间查询进度',
-  td: '每日更新锻炼次数',
-};
 </script>
 <template>
   <div class="grid gap-4 md:gap-6">
@@ -77,6 +63,9 @@ const scheduleNames: Record<Module, string> = {
       <div>
         <h1 class="text-2xl font-semibold tracking-tight md:text-[1.75rem]">校园事务</h1>
         <p class="mt-1 text-sm text-muted-foreground">{{ today }}</p>
+        <p v-if="mod?.last_checked_at" class="mt-0.5 text-xs text-muted-foreground">
+          {{ mod.last_error ? '最近尝试' : '更新于' }} {{ formatTime(mod.last_checked_at) }}
+        </p>
       </div>
       <Button variant="outline" :disabled="busy || loading" @click="act(api[tab].sync)">
         <RefreshCwIcon :class="{ 'animate-spin': busy }" />
@@ -96,14 +85,8 @@ const scheduleNames: Record<Module, string> = {
           <span>{{ id === 'classroom' ? '今日课堂' : moduleNames[id] }}</span>
         </TabsTrigger>
       </TabsList>
-      <Card v-if="mod" class="py-4">
+      <Card v-if="mod && tab !== 'classroom'" class="py-4">
         <CardContent class="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-6">
-          <div class="sm:mr-auto">
-            <p class="font-medium">{{ scheduleNames[tab] }}</p>
-            <p v-if="mod.last_checked_at" class="mt-1 text-xs text-muted-foreground">
-              {{ mod.last_error ? '最近尝试' : '更新于' }} {{ formatTime(mod.last_checked_at) }}
-            </p>
-          </div>
           <template v-if="tab === 'boya'">
             <div class="flex items-center justify-between gap-3">
               <Label for="auto-sign">自动签到与签退</Label>
@@ -153,10 +136,10 @@ const scheduleNames: Record<Module, string> = {
           </div>
         </CardContent>
       </Card>
-      <Alert v-if="actionError || settingsError || error || mod?.last_error" variant="destructive">
-        {{ actionError || settingsError || error || mod?.last_error }}
+      <Alert v-if="settingsError || error || mod?.last_error" variant="destructive">
+        <AlertDescription>{{ settingsError || error || mod?.last_error }}</AlertDescription>
       </Alert>
-      <p v-if="mod && !mod.last_checked_at && !actionError" class="text-sm text-muted-foreground">
+      <p v-if="mod && !mod.last_checked_at" class="text-sm text-muted-foreground">
         首次使用请在设置中连接校园账号。
       </p>
       <p v-if="loading" class="py-10 text-center text-sm text-muted-foreground" role="status">正在获取校园事务…</p>

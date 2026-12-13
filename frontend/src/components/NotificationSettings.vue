@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Label } from '@/components/ui/label';
-import { Alert } from '@/components/ui/alert';
 import { onMounted, reactive, ref } from 'vue';
+import { toast } from 'vue-sonner';
 import { api, type NotificationRule } from '@/api/client';
 import { useAction } from '@/composables/useAction';
 import { Button } from '@/components/ui/button';
@@ -18,7 +18,7 @@ const form = reactive({
   group: 'autoBUAA',
 });
 const rules = ref<NotificationRule[]>([]);
-const { busy, error, message, act } = useAction();
+const { busy, act } = useAction();
 const timedRules = ['signup_reminder', 'signin_reminder', 'signout_reminder'];
 
 async function load() {
@@ -46,7 +46,7 @@ async function save(event: SubmitEvent) {
     const result = await api.notifications.test(id);
     if (!result.ok) throw new Error(result.message || '推送失败，请查看通知记录');
   }
-  message.value = test ? '测试通知已发送' : '通知设置已保存';
+  toast.success(test ? '测试通知已发送' : '通知设置已保存');
 }
 async function update(rule: NotificationRule, enabled: boolean, advance_minutes = rule.advance_minutes) {
   await api.notifications.updateRule(rule.id, { enabled, advance_minutes });
@@ -62,7 +62,6 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
   <Card>
     <CardHeader><CardTitle>Bark 通知</CardTitle></CardHeader>
     <CardContent class="space-y-5">
-      <Alert v-if="error" variant="destructive">{{ error }}</Alert>
       <Button v-if="!channelId && !busy" variant="outline" @click="act(load)">重新获取通知设置</Button>
       <form v-if="channelId" class="space-y-5" @submit.prevent="act(() => save($event))">
         <div class="flex items-center justify-between gap-3">
@@ -93,7 +92,6 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
             测试推送
           </Button>
         </div>
-        <Alert v-if="message" role="status">{{ message }}</Alert>
       </form>
       <div v-if="rules.length" class="border-t pt-5">
         <h4 class="font-semibold">提醒规则</h4>

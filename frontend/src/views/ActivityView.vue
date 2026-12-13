@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
-import { Alert } from '@/components/ui/alert';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { computed, ref } from 'vue';
 import { api, type ExecutionItem, type NotificationEvent } from '@/api/client';
 import { taskNames, moduleNames, notificationStatusNames } from '@/lib/format';
@@ -70,7 +70,7 @@ function notificationText(event: NotificationEvent) {
           {{ name }}
         </TabsTrigger>
       </TabsList>
-      <Alert v-if="error" variant="destructive">{{ error }}</Alert>
+      <Alert v-if="error" variant="destructive"><AlertDescription>{{ error }}</AlertDescription></Alert>
       <p v-if="loading" role="status" class="py-10 text-center text-sm text-muted-foreground">正在获取记录…</p>
       <TabsContent value="executions">
         <Card v-if="data?.executions" class="py-1 sm:py-2">
