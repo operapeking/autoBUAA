@@ -27,7 +27,7 @@
 docker compose up -d
 ```
 
-Compose 默认拉取 `ghcr.io/operapeking/autobuaa:latest` 镜像（推送 `main` 分支或 `v*` tag 时，GitHub Actions 先运行后端与前端测试，构建镜像并启动冒烟测试，通过后推送，同时生成 `sha-<commit>` 标签）。私有镜像需先 `docker login ghcr.io`；本地构建改用 `docker compose up -d --build`。
+Compose 默认拉取 `ghcr.io/operapeking/autobuaa:latest` 镜像（推送 `main` 分支或 `v*` tag 时，GitHub Actions 先运行后端与前端测试，然后构建并推送镜像）。私有镜像需先 `docker login ghcr.io`；本地构建改用 `docker compose up -d --build`。
 
 访问 `http://<服务器IP>:8080`，设置管理员密码。在“设置”中保存并连接校园账号，配置 Bark 通知。连接成功后各业务立即更新。
 
