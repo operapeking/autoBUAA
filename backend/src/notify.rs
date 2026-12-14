@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::buaa::Http;
 use crate::util::{Time, from_ms, ms, now};
 
 const RETRY_DELAYS_SECONDS: [i64; 3] = [5, 30, 120];
@@ -167,12 +166,13 @@ async fn send_bark(bark: &Bark, device_key: &str, title: &str, body: &str) -> Re
     if let Some(sound) = bark.sound.as_deref().filter(|s| !s.is_empty()) {
         payload["sound"] = sound.into();
     }
-    let http = Http::plain(10);
-    let resp = http.send(http.client.post(url).json(&payload)).await.map_err(|e| e.to_string())?;
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("HTTP {}", resp.status));
+    let client =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let resp = client.post(url).json(&payload).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
     }
-    let Some(data) = resp.json() else { return Ok(()) };
+    let Some(data) = resp.json::<Value>().await.ok() else { return Ok(()) };
     match data.get("code") {
         None | Some(Value::Null) => Ok(()),
         Some(code) if code == 200 || code == "200" => Ok(()),
