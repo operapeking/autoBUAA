@@ -66,7 +66,10 @@ fn env(name: &str, default: &str) -> String {
 
 async fn healthcheck(bind: &str) -> std::process::ExitCode {
     let port = bind.rsplit(':').next().unwrap_or("8080");
-    let ok = buaa::Http::plain(3).get(&format!("http://127.0.0.1:{port}/health")).await.is_ok_and(|r| r.status == 200);
+    let ok = buaa::Http::plain(3)
+        .get(&format!("http://127.0.0.1:{port}/health"))
+        .await
+        .is_ok_and(|r| r.status == 200 && r.json().is_some_and(|v| v["status"] == "ok"));
     if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }
 

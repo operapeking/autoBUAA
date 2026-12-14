@@ -118,11 +118,12 @@ async fn health(State(app): State<AppRef>) -> Json<Value> {
             (m.to_string(), v)
         })
         .collect();
+    let running = heartbeat.is_some_and(|t| now() - t < Duration::seconds(30));
     Json(json!({
-        "status": "ok",
+        "status": if running { "ok" } else { "degraded" },
         "network_mode": net,
         "scheduler": {
-            "running": heartbeat.is_some_and(|t| now() - t < Duration::seconds(30)),
+            "running": running,
             "last_heartbeat_at": iso(heartbeat),
         },
         "modules": modules,
