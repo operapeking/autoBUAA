@@ -539,14 +539,23 @@ pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
         if app.inflight.lock().unwrap().insert(id) {
             let app = app.clone();
             tokio::spawn(async move {
+                let _guard = InflightGuard(app.clone(), id);
                 if let Err(e) = execute(&app, id, hooks).await {
                     tracing::error!("execution {id} failed: {e}");
                 }
-                app.inflight.lock().unwrap().remove(&id);
             });
         }
     }
     notify::dispatch_due(app).await
+}
+
+/// Releases the inflight slot even when the execution task panics.
+struct InflightGuard(Arc<App>, i64);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.lock().unwrap().remove(&self.1);
+    }
 }
 
 async fn execute(app: &Arc<App>, id: i64, hooks: Hooks) -> rusqlite::Result<()> {
