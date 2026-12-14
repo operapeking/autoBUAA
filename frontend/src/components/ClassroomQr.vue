@@ -13,72 +13,127 @@ const error = ref('');
 const submitting = ref(false);
 const attempt = ref(0);
 
+function isNetworkFailure(err: unknown) {
+  const name = typeof err === 'object' && err !== null && 'name' in err ? String(err.name) : '';
+  return err instanceof TypeError || name === 'AbortError' || name === 'TimeoutError' || name === 'NetworkError';
+}
+
 watch(
   [auth, attempt, () => props.courseId],
   ([authorize, , id], _, onCleanup) => {
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    let finished = false;
+    let failed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
     const expiry = setTimeout(() => emit('close'), authorize ? 600000 : 120000);
+    const wake = () => {
+      if (!stopped && !finished && !failed && !running && timer === undefined && !document.hidden) void update();
+    };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
     onCleanup(() => {
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(closeTimer);
       clearTimeout(expiry);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', wake);
     });
     image.value = status.value = error.value = '';
     let key = '';
+    let authCode = '';
     let lastStatus: string | undefined;
     let restarts = 0;
 
+    function schedule() {
+      if (stopped || finished || failed || document.hidden) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void update();
+      }, 2000);
+    }
+
     async function startAuth() {
+      key = '';
+      authCode = '';
+      lastStatus = undefined;
       image.value = '';
       const payload = await api.classroom.scanAuthStart();
       if (stopped) return;
       key = payload.key;
-      lastStatus = undefined;
       image.value = 'data:image/png;base64,' + payload.qr_png;
       status.value = '请使用“智慧北航”App 扫码并确认授权';
     }
 
+    async function submitSign(code: string) {
+      submitting.value = true;
+      status.value = '授权成功，正在签到…';
+      try {
+        const sign = await api.classroom.scanSign(id, code);
+        if (stopped) return;
+        if (!sign.ok) throw new Error(sign.message || '签到失败');
+        status.value = sign.message || (sign.already_signed ? '该课程已签到' : '签到成功');
+        finished = true;
+        closeTimer = setTimeout(() => emit('close'), 5000);
+        emit('signed');
+      } finally {
+        submitting.value = false;
+      }
+    }
+
     async function update() {
-      if (stopped) return;
+      if (stopped || running || finished || failed || document.hidden) return;
+      running = true;
       try {
         if (!authorize) {
           const payload = await api.classroom.signinQr(id);
           if (stopped) return;
           const qr = await QRCode.toDataURL(payload.qr_url, { width: 220, margin: 1 });
-          if (!stopped) image.value = qr;
+          if (!stopped) {
+            image.value = qr;
+            status.value = '';
+          }
         } else if (!key) {
           await startAuth();
+        } else if (authCode) {
+          await submitSign(authCode);
         } else {
           const result = await api.classroom.scanAuthPoll(key, lastStatus);
           if (stopped) return;
           lastStatus = result.status;
           if (lastStatus === 'QRCODE_SCAN_SUCC' && result.auth_code) {
-            submitting.value = true;
-            status.value = '授权成功，正在签到…';
-            try {
-              const sign = await api.classroom.scanSign(id, result.auth_code);
-              if (stopped) return;
-              if (!sign.ok) throw new Error(sign.message || '签到失败');
-              status.value = sign.message || (sign.already_signed ? '该课程已签到' : '签到成功');
-              timer = setTimeout(() => emit('close'), 5000);
-            } finally {
-              submitting.value = false;
-              if (!stopped) emit('signed');
+            authCode = result.auth_code;
+            await submitSign(authCode);
+          } else {
+            if (lastStatus === 'QRCODE_SCAN_NEVER') status.value = '请使用“智慧北航”App 扫码并确认授权';
+            if (lastStatus === 'QRCODE_SCAN_ING') status.value = '已扫码，请在“智慧北航”App 中确认授权';
+            if (lastStatus === 'QRCODE_SCAN_FAIL' || lastStatus === 'QRCODE_SCAN_ERR') {
+              if (++restarts > 3) throw new Error('二维码已失效');
+              await startAuth();
             }
-            return;
-          }
-          if (lastStatus === 'QRCODE_SCAN_ING') status.value = '已扫码，请在“智慧北航”App 中确认授权';
-          if (lastStatus === 'QRCODE_SCAN_FAIL' || lastStatus === 'QRCODE_SCAN_ERR') {
-            if (++restarts > 3) throw new Error('二维码已失效');
-            await startAuth();
           }
         }
-        if (!stopped) timer = setTimeout(update, 2000);
+        if (!stopped) schedule();
       } catch (err) {
         if (stopped) return;
-        image.value = status.value = '';
-        error.value = err instanceof Error ? err.message : '获取签到状态失败';
+        if (isNetworkFailure(err)) {
+          error.value = '';
+          if (authorize) {
+            status.value = key ? '网络连接中断，恢复后自动继续签到…' : '网络连接中断，正在重新获取授权二维码…';
+          } else {
+            status.value = '网络连接中断，恢复后自动刷新二维码…';
+          }
+          schedule();
+        } else {
+          failed = true;
+          image.value = status.value = '';
+          error.value = err instanceof Error ? err.message : '获取签到状态失败';
+        }
+      } finally {
+        running = false;
       }
     }
     void update();
@@ -100,7 +155,7 @@ watch(
     />
     <p v-else class="py-12">正在生成二维码…</p>
     <p v-if="!error" class="mt-3" role="status">
-      {{ auth ? status : '请使用“智慧北航”App 扫码，二维码每 2 秒更新，2 分钟后收起' }}
+      {{ auth ? status : status || '请使用“智慧北航”App 扫码，二维码每 2 秒更新，2 分钟后收起' }}
     </p>
     <Button variant="link" :disabled="submitting" @click="auth = !auth">
       {{ auth ? '改用课程签到码手动扫码' : '改用授权自动签到' }}

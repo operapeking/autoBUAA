@@ -166,6 +166,71 @@ describe('课堂签到', () => {
     await flush();
     expect(api.classroom.scanSign).not.toHaveBeenCalled();
   });
+
+  it('授权轮询被移动浏览器中断后沿用原二维码恢复签到', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
+    vi.mocked(api.classroom.scanAuthPoll)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({ status: 'QRCODE_SCAN_SUCC', auth_code: 'code-1' });
+    const { element } = render(CampusView);
+    await flush();
+    await click(element, '扫码签到');
+    await click(element, '改用授权自动签到');
+    await vi.advanceTimersByTimeAsync(2000);
+    await flush();
+    expect(element.textContent).not.toContain('Failed to fetch');
+    expect(api.classroom.scanAuthStart).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(2000);
+    await flush();
+    expect(api.classroom.scanAuthStart).toHaveBeenCalledOnce();
+    expect(api.classroom.scanSign).toHaveBeenCalledWith('one', 'code-1');
+  });
+
+  it('签到提交被网络中断后重用授权码重试', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
+    vi.mocked(api.classroom.scanAuthPoll).mockResolvedValueOnce({ status: 'QRCODE_SCAN_SUCC', auth_code: 'code-1' });
+    vi.mocked(api.classroom.scanSign)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce({ ok: true, already_signed: true, message: '该课程已签到' });
+    const { element } = render(CampusView);
+    await flush();
+    await click(element, '扫码签到');
+    await click(element, '改用授权自动签到');
+    await vi.advanceTimersByTimeAsync(2000);
+    await flush();
+    expect(api.classroom.scanSign).toHaveBeenCalledTimes(1);
+    expect(element.textContent).toContain('网络连接中断');
+    await vi.advanceTimersByTimeAsync(2000);
+    await flush();
+    expect(api.classroom.scanSign).toHaveBeenCalledTimes(2);
+    expect(api.classroom.scanSign).toHaveBeenLastCalledWith('one', 'code-1');
+    expect(element.textContent).toContain('该课程已签到');
+  });
+
+  it('切到后台暂停授权轮询，回到前台立即恢复', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    try {
+      const { element } = render(CampusView);
+      await flush();
+      await click(element, '扫码签到');
+      await click(element, '改用授权自动签到');
+      await vi.advanceTimersByTimeAsync(2000);
+      await flush();
+      const calls = vi.mocked(api.classroom.scanAuthPoll).mock.calls.length;
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(api.classroom.scanAuthPoll).toHaveBeenCalledTimes(calls);
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+      await flush();
+      expect(api.classroom.scanAuthPoll).toHaveBeenCalledTimes(calls + 1);
+    } finally {
+      Reflect.deleteProperty(document, 'hidden');
+    }
+  });
 });
 
 describe('博雅课程', () => {
