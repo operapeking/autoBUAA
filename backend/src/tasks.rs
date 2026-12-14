@@ -1,56 +1,15 @@
 //! Business task handlers run by the scheduler.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::App;
 use crate::buaa::{BuaaError, boya};
 use crate::modules;
 use crate::notify::{self, Notice};
-use crate::scheduler::{CONFIRM_STAGE, Ctx, Outcome, TaskResult};
+use crate::scheduler::{CONFIRM_STAGE, Ctx, Outcome, TaskResult, TaskType};
 use crate::util::{now, text};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskType {
-    ClassroomSync,
-    BoyaSync,
-    YgdkSync,
-    TdSync,
-    BoyaSelect,
-    BoyaSignin,
-    BoyaSignout,
-}
-
-impl TaskType {
-    const ALL: [TaskType; 7] = [
-        Self::ClassroomSync,
-        Self::BoyaSync,
-        Self::YgdkSync,
-        Self::TdSync,
-        Self::BoyaSelect,
-        Self::BoyaSignin,
-        Self::BoyaSignout,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClassroomSync => "classroom.sync_today",
-            Self::BoyaSync => "boya.sync_courses",
-            Self::YgdkSync => "ygdk.sync_overview",
-            Self::TdSync => "td.sync_overview",
-            Self::BoyaSelect => "boya.auto_select",
-            Self::BoyaSignin => "boya.auto_signin",
-            Self::BoyaSignout => "boya.auto_signout",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.as_str() == s)
-    }
-
-    pub fn module(self) -> &'static str {
-        self.as_str().split('.').next().unwrap()
-    }
-}
 
 /// Reservations retry every 10 minutes while selection is open.
 const SELECT_RETRY_SECONDS: i64 = 600;
@@ -79,7 +38,12 @@ async fn sync(
     }
 }
 
-pub async fn run(app: &App, ctx: &Ctx) -> TaskResult {
+/// Dispatch entry wired into the scheduler by the composition root.
+pub fn run_boxed(app: Arc<App>, ctx: Ctx) -> Pin<Box<dyn Future<Output = TaskResult> + Send>> {
+    Box::pin(async move { run(&app, &ctx).await })
+}
+
+async fn run(app: &App, ctx: &Ctx) -> TaskResult {
     match ctx.task {
         TaskType::ClassroomSync => {
             sync(app, "classroom", "课堂课表", async {

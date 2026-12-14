@@ -1,5 +1,7 @@
 //! Persistent scheduler: schedules produce executions; executions run task handlers.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::{Duration, NaiveTime, TimeZone};
@@ -9,12 +11,66 @@ use serde_json::Value;
 
 use crate::App;
 use crate::notify::{self, Notice};
-use crate::tasks::{self, TaskType};
 use crate::util::{Time, from_ms, ms, now, tz};
 
 const QUERY_RETRY_DELAYS: [i64; 3] = [5, 15, 45];
 const EXPIRED: &str = "已超过任务有效时间";
 pub const CONFIRM_STAGE: &str = "confirm";
+
+/// Kinds of business work that can be scheduled. Handlers live in `tasks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskType {
+    ClassroomSync,
+    BoyaSync,
+    YgdkSync,
+    TdSync,
+    BoyaSelect,
+    BoyaSignin,
+    BoyaSignout,
+}
+
+impl TaskType {
+    const ALL: [TaskType; 7] = [
+        Self::ClassroomSync,
+        Self::BoyaSync,
+        Self::YgdkSync,
+        Self::TdSync,
+        Self::BoyaSelect,
+        Self::BoyaSignin,
+        Self::BoyaSignout,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassroomSync => "classroom.sync_today",
+            Self::BoyaSync => "boya.sync_courses",
+            Self::YgdkSync => "ygdk.sync_overview",
+            Self::TdSync => "td.sync_overview",
+            Self::BoyaSelect => "boya.auto_select",
+            Self::BoyaSignin => "boya.auto_signin",
+            Self::BoyaSignout => "boya.auto_signout",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    pub fn module(self) -> &'static str {
+        self.as_str().split('.').next().unwrap()
+    }
+}
+
+/// Task handler dispatch wired in by the composition root.
+pub type Runner = fn(Arc<App>, Ctx) -> Pin<Box<dyn Future<Output = TaskResult> + Send>>;
+
+/// Business policy wired in by the composition root: what currently pauses
+/// business tasks, and the task handler dispatch.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    pub blocker: fn(&Connection) -> Option<String>,
+    pub runner: Runner,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -378,7 +434,7 @@ pub fn recover(app: &App) -> rusqlite::Result<()> {
 }
 
 /// Turn a due schedule into a pending execution; missed runs coalesce into one.
-fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time) -> rusqlite::Result<Option<i64>> {
+fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time, hooks: Hooks) -> rusqlite::Result<Option<i64>> {
     let Some(trigger) = &sched.trigger else {
         cancel_schedule(c, sched.id)?;
         return Ok(None);
@@ -418,7 +474,7 @@ fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time) -> rusqlite:
         )?;
         return Ok(None);
     }
-    let block = crate::modules::blocking_reason(c);
+    let block = (hooks.blocker)(c);
     c.execute("UPDATE schedules SET blocking_reason = ? WHERE id = ?", params![block, sched.id])?;
     let active: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM executions WHERE schedule_id = ? AND status IN ('pending', 'running', 'waiting', 'pending_confirm'))",
@@ -432,7 +488,7 @@ fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time) -> rusqlite:
 }
 
 /// One scheduler cycle: claim due schedules and executions, spawn them, send notifications.
-pub async fn tick(app: &Arc<App>) -> rusqlite::Result<()> {
+pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
     let now = now();
     *app.heartbeat.lock().unwrap() = Some(now);
     let claimed = {
@@ -445,7 +501,7 @@ pub async fn tick(app: &Arc<App>) -> rusqlite::Result<()> {
             .collect::<rusqlite::Result<_>>()?;
         for (id, due_at) in due {
             if let Some(sched) = load_schedule(&tx, id)? {
-                claimed.extend(claim(&tx, &sched, from_ms(Some(due_at)).unwrap(), now)?);
+                claimed.extend(claim(&tx, &sched, from_ms(Some(due_at)).unwrap(), now, hooks)?);
             }
         }
         let retries: Vec<Execution> = tx
@@ -466,7 +522,7 @@ pub async fn tick(app: &Arc<App>) -> rusqlite::Result<()> {
             if sched.status == "cancelled" {
                 continue;
             }
-            if let Some(reason) = crate::modules::blocking_reason(&tx) {
+            if let Some(reason) = (hooks.blocker)(&tx) {
                 tx.execute("UPDATE schedules SET blocking_reason = ? WHERE id = ?", params![reason, sched.id])?;
                 tx.execute(
                     "UPDATE executions SET status = 'waiting', wait_reason = ?, retry_at = ? WHERE id = ?",
@@ -483,7 +539,7 @@ pub async fn tick(app: &Arc<App>) -> rusqlite::Result<()> {
         if app.inflight.lock().unwrap().insert(id) {
             let app = app.clone();
             tokio::spawn(async move {
-                if let Err(e) = execute(&app, id).await {
+                if let Err(e) = execute(&app, id, hooks).await {
                     tracing::error!("execution {id} failed: {e}");
                 }
                 app.inflight.lock().unwrap().remove(&id);
@@ -493,7 +549,7 @@ pub async fn tick(app: &Arc<App>) -> rusqlite::Result<()> {
     notify::dispatch_due(app).await
 }
 
-async fn execute(app: &Arc<App>, id: i64) -> rusqlite::Result<()> {
+async fn execute(app: &Arc<App>, id: i64, hooks: Hooks) -> rusqlite::Result<()> {
     let _permit = app.jobs.acquire().await.expect("semaphore open");
     let ctx = {
         let c = app.db.conn();
@@ -529,7 +585,7 @@ async fn execute(app: &Arc<App>, id: i64) -> rusqlite::Result<()> {
         if ex.status != "running" {
             return Ok(());
         }
-        let blocked = crate::modules::blocking_reason(&c);
+        let blocked = (hooks.blocker)(&c);
         if blocked.is_some() || sched.status != "enabled" || sched.version != ex.version {
             c.execute(
                 "UPDATE executions SET status = 'cancelled', finished_at = ?, result_summary = ?, retry_at = NULL WHERE id = ?",
@@ -542,8 +598,9 @@ async fn execute(app: &Arc<App>, id: i64) -> rusqlite::Result<()> {
         }
     }
     tracing::debug!("executing task {id} ({})", ctx.task.as_str());
-    let result = tasks::run(app, &ctx).await;
-    tracing::debug!("task {id} ({}): {}", ctx.task.as_str(), result.summary);
+    let task = ctx.task;
+    let result = (hooks.runner)(app.clone(), ctx).await;
+    tracing::debug!("task {id} ({}): {}", task.as_str(), result.summary);
     finalize(app, id, result)?;
     drop(_module);
     notify::dispatch_due(app).await
@@ -623,14 +680,14 @@ fn finalize(app: &App, id: i64, result: TaskResult) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-pub fn start(app: Arc<App>) {
+pub fn start(app: Arc<App>, hooks: Hooks) {
     if let Err(e) = recover(&app) {
         tracing::error!("scheduler recovery failed: {e}");
     }
     tokio::spawn(async move {
         loop {
             let a = app.clone();
-            match tokio::spawn(async move { tick(&a).await }).await {
+            match tokio::spawn(async move { tick(&a, hooks).await }).await {
                 Ok(Err(e)) => tracing::error!("scheduler tick failed: {e}"),
                 Err(e) => tracing::error!("scheduler tick panicked: {e}"),
                 Ok(Ok(())) => {}

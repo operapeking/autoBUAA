@@ -11,8 +11,7 @@ use crate::App;
 use crate::buaa::{self, BuaaError, Result, boya, classroom, td, ygdk};
 use crate::db;
 use crate::notify::{self, Notice, REMINDER_EVENTS};
-use crate::scheduler::{Trigger, cancel_active, cancel_schedule, upsert_schedule};
-use crate::tasks::TaskType;
+use crate::scheduler::{TaskType, Trigger, cancel_active, cancel_schedule, upsert_schedule};
 use crate::util::{Time, fmt_sh, now, now_sh, parse_sh, tz};
 
 pub const MODULES: [&str; 4] = ["classroom", "boya", "ygdk", "td"];

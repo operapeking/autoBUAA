@@ -114,7 +114,7 @@ async fn main() -> std::process::ExitCode {
         notify::seed_rules(&c).expect("seed notification rules");
         modules::reconcile(&c, &[]).expect("reconcile schedules");
     }
-    scheduler::start(app.clone());
+    scheduler::start(app.clone(), scheduler::Hooks { blocker: modules::blocking_reason, runner: tasks::run_boxed });
 
     let dist = PathBuf::from(env("FRONTEND_DIST_DIR", "frontend/dist"));
     let mut router = api::router(app);
