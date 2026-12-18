@@ -5,14 +5,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::App;
-use crate::buaa::{BuaaError, boya};
-use crate::modules;
+use crate::buaa::{BuaaError, boya, classroom};
+use crate::modules::{self, TaskType};
 use crate::notify::{self, Notice};
-use crate::scheduler::{CONFIRM_STAGE, Ctx, Outcome, TaskResult, TaskType};
-use crate::util::{now, text};
-
-/// Reservations retry every 10 minutes while selection is open.
-const SELECT_RETRY_SECONDS: i64 = 600;
+use crate::scheduler::{CONFIRM_STAGE, Ctx, Outcome, TaskResult};
+use crate::util::{now, now_sh, text};
 
 /// Upstream messages meaning "not possible right now"; reservations keep polling on these.
 const RETRY_LATER_WORDS: [&str; 7] =
@@ -44,25 +41,29 @@ pub fn run_boxed(app: Arc<App>, ctx: Ctx) -> Pin<Box<dyn Future<Output = TaskRes
 }
 
 async fn run(app: &App, ctx: &Ctx) -> TaskResult {
-    match ctx.task {
+    let Some(task) = TaskType::parse(&ctx.task_type) else {
+        return TaskResult::failed(format!("未知任务类型: {}", ctx.task_type)).complete();
+    };
+    match task {
         TaskType::ClassroomSync => {
             sync(app, "classroom", "课堂课表", async {
                 let courses = modules::sync_classroom(app).await?;
-                Ok(format!("课堂课表已同步: 当日 {} 门课程", courses.len()))
+                Ok(format!("课堂课表已同步: 当日课程 {}", courses.len()))
             })
             .await
         }
+        TaskType::ClassroomAutoSign => classroom_sign(app, ctx).await,
         TaskType::YgdkSync => {
             sync(app, "ygdk", "阳光打卡", async {
                 let o = modules::sync_ygdk(app).await?;
-                Ok(format!("阳光打卡已同步: 本学期累计 {} 次", o.term_count.map_or("None".into(), |c| c.to_string())))
+                Ok(format!("阳光打卡已同步: 本学期累计 {}", o.term_count.map_or("None".into(), |c| c.to_string())))
             })
             .await
         }
         TaskType::TdSync => {
             sync(app, "td", "体能锻炼", async {
                 Ok(match modules::sync_td(app).await?.term_count {
-                    Some(count) => format!("体能锻炼已同步: 本学期累计 {count} 次"),
+                    Some(count) => format!("体能锻炼已同步: 本学期累计 {count}"),
                     None => "体能锻炼已同步: 本学期暂无记录".into(),
                 })
             })
@@ -71,7 +72,7 @@ async fn run(app: &App, ctx: &Ctx) -> TaskResult {
         TaskType::BoyaSync => {
             sync(app, "boya", "博雅课程", async {
                 let (courses, chosen, valid) = modules::sync_boya(app).await?;
-                Ok(format!("博雅课程已同步: 可选 {courses} 门，已选 {chosen} 门，有效次数 {valid}"))
+                Ok(format!("博雅课程已同步: 可选 {courses}，已选 {chosen}，有效 {valid}"))
             })
             .await
         }
@@ -128,7 +129,10 @@ async fn select(app: &App, ctx: &Ctx) -> TaskResult {
         if let (Some(max), Some(current)) = (course.max_count, course.current_count)
             && current >= max
         {
-            return Ok(Step::Done(TaskResult::wait(format!("名额已满，等待空余名额: {name}"), SELECT_RETRY_SECONDS)));
+            return Ok(Step::Done(TaskResult::wait(
+                format!("名额已满，等待空余名额: {name}"),
+                modules::BOYA_SELECT_POLL_SECS,
+            )));
         }
         // Persist the confirmation marker before sending a non-idempotent request.
         save_select_pending(app, ctx, true)?;
@@ -161,17 +165,69 @@ async fn select(app: &App, ctx: &Ctx) -> TaskResult {
                 tracing::error!("clear select marker: {e}");
             }
             if RETRY_LATER_WORDS.iter().any(|w| msg.contains(w)) {
-                TaskResult::wait(msg, SELECT_RETRY_SECONDS)
+                TaskResult::wait(msg, modules::BOYA_SELECT_POLL_SECS)
             } else {
                 TaskResult::failed(format!("博雅报名失败: {msg}")).complete()
             }
         }
         Err(e) if pending => awaiting(e),
-        Err(e) => TaskResult::wait(format!("报名出错，等待重试: {e}"), SELECT_RETRY_SECONDS),
+        Err(e) => TaskResult::wait(format!("报名出错，等待重试: {e}"), modules::BOYA_SELECT_POLL_SECS),
     }
 }
 
-/// Autonomous sign-in (1) / sign-out (2) inside the platform's sign window.
+/// Authorization-free classroom sign-in inside the planned window.
+async fn classroom_sign(app: &App, ctx: &Ctx) -> TaskResult {
+    let id = text(ctx.params.get("course_sched_id"));
+    let name = text(ctx.params.get("course_name"));
+    let label = if name.is_empty() { id.clone() } else { name.clone() };
+    let date = text(ctx.params.get("date"));
+    let date = if date.is_empty() { now_sh().format("%Y%m%d").to_string() } else { date };
+    let net = app.net();
+    let attempt = async {
+        let res = classroom::auto_sign(app, net, &id, &date).await?;
+        if res.success {
+            if let Err(e) = modules::mark_classroom_signed(app, &id, &date) {
+                tracing::error!("mark classroom signed: {e}");
+            }
+            let done = if res.already_signed { "已签到" } else { "课堂签到成功" };
+            let mut result = TaskResult::succeeded(format!("{done}: {label}")).complete();
+            if !res.already_signed {
+                result = result.event(Notice::new(
+                    "task_succeeded",
+                    format!("classroom:signed:{id}:{date}"),
+                    "classroom",
+                    format!("课堂签到成功: {label}"),
+                    "已完成课堂签到",
+                ));
+            }
+            return Ok(result);
+        }
+        Ok(TaskResult::wait(format!("等待平台签到开放: {label}"), 30))
+    };
+    match attempt.await {
+        Ok(result) => result,
+        Err(BuaaError::OutcomeUnknown(msg)) => TaskResult {
+            confirm: true,
+            wait_reason: Some(msg.clone()),
+            ..TaskResult::new(Outcome::PendingConfirm, msg.clone())
+        }
+        .event(Notice::new(
+            "outcome_unknown",
+            format!("classroom:unknown:{}", ctx.execution_id),
+            "classroom",
+            format!("课堂签到结果待确认: {label}"),
+            format!("原因: {msg}"),
+        )),
+        Err(BuaaError::Terminal(msg)) if msg.contains("未找到该课程") => {
+            TaskResult::failed(format!("课堂签到失败: {msg}")).complete()
+        }
+        Err(BuaaError::Terminal(msg)) => TaskResult::wait(format!("等待平台签到开放: {msg}"), 30),
+        Err(BuaaError::Captcha(msg)) => captcha_wait(msg),
+        Err(e) => TaskResult::failed(format!("课堂签到失败: {e}")).retryable(e),
+    }
+}
+
+/// Autonomous sign-in / sign-out inside the platform's sign window.
 async fn sign(app: &App, ctx: &Ctx, sign_type: i64) -> TaskResult {
     let (course_id, name) = course_params(ctx);
     let label = if sign_type == 1 { "签到" } else { "签退" };

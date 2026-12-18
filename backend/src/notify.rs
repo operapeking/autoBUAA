@@ -1,18 +1,23 @@
 //! Deduplicated notification events and Bark delivery with retries.
 
+use std::sync::LazyLock;
+
 use chrono::Duration;
 use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::util::{Time, from_ms, ms, now};
+use crate::util::{Time, epoch, from_epoch, now};
 
-const RETRY_DELAYS_SECONDS: [i64; 3] = [5, 30, 120];
+const RETRY_DELAYS: [i64; 3] = [5, 30, 120];
+static BARK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("bark http client")
+});
 
 pub const REMINDER_EVENTS: [&str; 4] = ["signup_reminder", "signin_reminder", "signout_reminder", "exercise_reminder"];
 
-/// (event_type, module, advance minutes, description) of the reminders users can switch off.
+/// (event_type, module, advance, description) of the reminders users can switch off.
 /// Other events (task results, captcha prompts) are always sent.
 pub const RULES: [(&str, &str, i64, &str); 5] = [
     ("exercise_reminder", "ygdk", 0, "阳光打卡进度提醒"),
@@ -81,17 +86,17 @@ impl Notice {
 pub fn seed_rules(c: &Connection) -> rusqlite::Result<()> {
     for (event_type, module, advance, _) in RULES {
         c.execute(
-            "INSERT OR IGNORE INTO notification_rules (event_type, module, enabled, advance_minutes) VALUES (?, ?, 1, ?)",
+            "INSERT OR IGNORE INTO notification_rules (event_type, module, enabled, advance) VALUES (?, ?, 1, ?)",
             params![event_type, module, advance],
         )?;
     }
     Ok(())
 }
 
-/// (enabled, advance minutes) of the rule for this event, if it has one.
+/// (enabled, advance) of the rule for this event, if it has one.
 pub fn rule(c: &Connection, event_type: &str, module: &str) -> rusqlite::Result<Option<(bool, i64)>> {
     c.query_row(
-        "SELECT enabled, advance_minutes FROM notification_rules WHERE event_type = ? AND module = ?",
+        "SELECT enabled, advance FROM notification_rules WHERE event_type = ? AND module = ?",
         params![event_type, module],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
@@ -123,14 +128,14 @@ pub fn publish(c: &Connection, n: &Notice) -> rusqlite::Result<Option<i64>> {
     if let Some((id, ..)) = existing {
         c.execute(
             "UPDATE notifications SET title = ?, body = ?, status = 'pending', send_at = ?, expires_at = ? WHERE id = ?",
-            params![title, n.body, ms(send_at), ms(expires_at), id],
+            params![title, n.body, epoch(send_at), epoch(expires_at), id],
         )?;
         return Ok(Some(id));
     }
     c.execute(
         "INSERT INTO notifications (key, event_type, module, execution_id, title, body, status, send_at, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
-        params![n.key, n.event_type, n.module, n.execution_id, title, n.body, ms(send_at), ms(expires_at), ms(now)],
+        params![n.key, n.event_type, n.module, n.execution_id, title, n.body, epoch(send_at), epoch(expires_at), epoch(now)],
     )?;
     Ok(Some(c.last_insert_rowid()))
 }
@@ -150,7 +155,7 @@ pub async fn dispatch_due(app: &App) -> rusqlite::Result<()> {
         let mut stmt = c.prepare(
             "SELECT id FROM notifications WHERE status = 'pending' AND (send_at IS NULL OR send_at <= ?) ORDER BY id LIMIT 20",
         )?;
-        stmt.query_map([ms(now())], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        stmt.query_map([epoch(now())], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for id in ids {
         deliver(app, id).await?;
@@ -166,17 +171,15 @@ async fn send_bark(bark: &Bark, device_key: &str, title: &str, body: &str) -> Re
     if let Some(sound) = bark.sound.as_deref().filter(|s| !s.is_empty()) {
         payload["sound"] = sound.into();
     }
-    let client =
-        reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
-    let resp = client.post(url).json(&payload).send().await.map_err(|e| e.to_string())?;
+    let resp = BARK_CLIENT.post(url).json(&payload).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(format!("状态 {}", resp.status()));
     }
     let Some(data) = resp.json::<Value>().await.ok() else { return Ok(()) };
     match data.get("code") {
         None | Some(Value::Null) => Ok(()),
         Some(code) if code == 200 || code == "200" => Ok(()),
-        Some(code) => Err(crate::util::opt_text(data.get("message")).unwrap_or(format!("Bark returned code {code}"))),
+        Some(code) => Err(crate::util::opt_text(data.get("message")).unwrap_or(format!("推送服务返回状态 {code}"))),
     }
 }
 
@@ -196,7 +199,7 @@ pub async fn deliver(app: &App, id: i64) -> rusqlite::Result<Option<String>> {
         let Some((event_type, module, title, body, send_at, expires_at)) = row else {
             return status(&c, id);
         };
-        if from_ms(send_at).is_some_and(|t| now < t) {
+        if from_epoch(send_at).is_some_and(|t| now < t) {
             return Ok(Some("pending".into()));
         }
         if now.timestamp_millis() >= expires_at || rule(&c, &event_type, &module)?.is_some_and(|(on, _)| !on) {
@@ -221,9 +224,9 @@ pub async fn deliver(app: &App, id: i64) -> rusqlite::Result<Option<String>> {
     let expires_at: i64 = c.query_row("SELECT expires_at FROM notifications WHERE id = ?", [id], |r| r.get(0))?;
     let (state, send_at) = match &outcome {
         Ok(()) => ("sent", None),
-        Err(_) => match RETRY_DELAYS_SECONDS.get(attempts as usize - 1) {
-            Some(delay) if ms(now + Duration::seconds(*delay)) < expires_at => {
-                ("pending", Some(ms(now + Duration::seconds(*delay))))
+        Err(_) => match RETRY_DELAYS.get(attempts as usize - 1) {
+            Some(delay) if epoch(now + Duration::seconds(*delay)) < expires_at => {
+                ("pending", Some(epoch(now + Duration::seconds(*delay))))
             }
             Some(_) => ("expired", None),
             None => ("failed", None),
@@ -231,7 +234,7 @@ pub async fn deliver(app: &App, id: i64) -> rusqlite::Result<Option<String>> {
     };
     c.execute(
         "UPDATE notifications SET attempts = ?, status = ?, send_at = ?, last_attempt_at = ?, last_error = ? WHERE id = ?",
-        params![attempts, state, send_at, ms(now), outcome.err(), id],
+        params![attempts, state, send_at, epoch(now), outcome.err(), id],
     )?;
     Ok(Some(state.into()))
 }

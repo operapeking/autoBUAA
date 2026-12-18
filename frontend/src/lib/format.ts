@@ -37,7 +37,6 @@ export const moduleNames: Record<string, string> = {
 };
 export const statusNames: Record<string, string> = {
   enabled: '已启用',
-  paused: '已暂停',
   completed: '已完成',
   cancelled: '已取消',
   pending: '等待执行',
@@ -48,14 +47,22 @@ export const statusNames: Record<string, string> = {
   failed: '失败',
   expired: '已过期',
   sent: '已发送',
-  skipped: '已跳过',
+};
+export const authNames: Record<string, string> = {
+  authenticated: '已连接',
+  configured: '已配置',
+  unconfigured: '等待配置',
+  captcha_required: '需要验证码',
+  failed: '登录失败',
 };
 export const networkNames: Record<NetworkMode, string> = {
   direct: '校园网直连',
   webvpn: '校外访问（d.buaa.edu.cn）',
+  atrust_panweb: 'aTrust VPN（vpn.buaa.edu.cn）',
 };
 export const taskNames: Record<string, string> = {
   'classroom.sync_today': '课堂课表更新',
+  'classroom.auto_signin': '课堂自动签到',
   'boya.sync_courses': '博雅课程更新',
   'boya.auto_select': '博雅预约报名',
   'boya.auto_signin': '博雅自动签到',
@@ -68,5 +75,4 @@ export const notificationStatusNames: Record<string, string> = {
   sent: '已发送',
   failed: '发送失败',
   expired: '已过期',
-  skipped: '已跳过',
 };

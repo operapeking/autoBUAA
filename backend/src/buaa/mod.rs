@@ -1,7 +1,9 @@
 //! Upstream BUAA adapters. Only session/account state is written from here.
 
+pub mod atrust;
 pub mod boya;
 pub mod captcha;
+mod cas;
 pub mod classroom;
 pub mod ibuaa;
 pub mod sso;
@@ -65,8 +67,8 @@ impl From<rusqlite::Error> for BuaaError {
 #[serde(rename_all = "snake_case")]
 pub enum Net {
     Direct,
-    #[serde(alias = "vpn_buaa")]
     Webvpn,
+    AtrustPanweb,
 }
 
 impl Net {
@@ -74,6 +76,7 @@ impl Net {
         match self {
             Net::Direct => "direct",
             Net::Webvpn => "webvpn",
+            Net::AtrustPanweb => "atrust_panweb",
         }
     }
 }
@@ -136,6 +139,7 @@ pub fn clear_state(app: &App, domain: &str) -> Result<()> {
 
 pub fn clear_all_states(app: &App) -> rusqlite::Result<()> {
     app.ibuaa.clear();
+    app.atrust_jar.clear();
     app.db.conn().execute("DELETE FROM kv WHERE key LIKE 'session:%'", []).map(drop)
 }
 
@@ -143,25 +147,35 @@ pub fn state_str(state: &Value, key: &str) -> String {
     crate::util::text(state.get(key))
 }
 
+/// Configured campus student id and decrypted password, or LoginFailed when incomplete.
+pub(super) fn account_credentials(app: &App) -> Result<(String, String)> {
+    let account = app.account();
+    let password = account.password.as_deref().and_then(|p| app.cipher.decrypt(p));
+    match (account.student_id, password) {
+        (student_id, Some(password)) if !student_id.is_empty() => Ok((student_id, password)),
+        _ => Err(BuaaError::LoginFailed("尚未配置北航学号与密码".into())),
+    }
+}
+
 // Cookie jar: domain cookies match subdomains, paths match by prefix, saved across requests.
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Cookie {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    pub path: String,
+struct Cookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
 }
 
 #[derive(Default)]
-pub struct Jar(Mutex<Vec<Cookie>>);
+pub(super) struct Jar(Mutex<Vec<Cookie>>);
 
 impl Jar {
     fn cookies(&self) -> std::sync::MutexGuard<'_, Vec<Cookie>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn snapshot(&self) -> Vec<Cookie> {
+    fn snapshot(&self) -> Vec<Cookie> {
         self.cookies().clone()
     }
 
@@ -207,6 +221,35 @@ impl reqwest::cookie::CookieStore for Jar {
     }
 }
 
+fn load_jar(app: &App, net: Net) -> Arc<Jar> {
+    let jar = Arc::new(Jar::default());
+    let state = load_state(app, &format!("sso:{}", net.as_str()));
+    if let Ok(cookies) = serde_json::from_value::<Vec<Cookie>>(state) {
+        *jar.cookies() = cookies;
+    }
+    jar
+}
+
+/// Shared in-memory cookie jar for the aTrust PANWEB route, persisted through the normal session state.
+#[derive(Default)]
+pub struct JarCache(Mutex<Option<Arc<Jar>>>);
+
+impl JarCache {
+    fn get_or_init(&self, app: &App) -> Arc<Jar> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(jar) = slot.as_ref() {
+            return jar.clone();
+        }
+        let jar = load_jar(app, Net::AtrustPanweb);
+        *slot = Some(jar.clone());
+        jar
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// A fully read upstream response.
 pub struct Resp {
     pub status: u16,
@@ -225,8 +268,12 @@ impl Resp {
         serde_json::from_slice(&self.body).ok()
     }
 
+    pub fn is_redirect_status(&self) -> bool {
+        matches!(self.status, 301 | 302 | 303 | 307 | 308)
+    }
+
     pub fn is_redirect(&self) -> bool {
-        matches!(self.status, 301 | 302 | 303 | 307 | 308) && self.location.is_some()
+        self.is_redirect_status() && self.location.is_some()
     }
 
     /// The redirect target resolved against the response URL.
@@ -240,35 +287,55 @@ pub fn join_url(base: &str, relative: &str) -> String {
     url::Url::parse(base).and_then(|b| b.join(relative)).map(String::from).unwrap_or_else(|_| relative.to_owned())
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else { return false };
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 pub struct Http {
     pub client: reqwest::Client,
-    pub jar: Arc<Jar>,
+    pub(super) jar: Arc<Jar>,
+    no_redirect: reqwest::Client,
+    follow_redirects: bool,
 }
 
 impl Http {
-    pub fn new(jar: Arc<Jar>, follow_redirects: bool, timeout_secs: u64) -> Self {
-        let client = reqwest::Client::builder()
-            .cookie_provider(jar.clone())
-            .redirect(if follow_redirects {
-                reqwest::redirect::Policy::limited(20)
-            } else {
-                reqwest::redirect::Policy::none()
+    pub(super) fn new(jar: Arc<Jar>, follow_redirects: bool, timeout: u64) -> Self {
+        let policy = if follow_redirects {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if webvpn::is_atrust_verify_url(attempt.url().as_str()) {
+                    attempt.stop()
+                } else if attempt.previous().len() >= 20 {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
             })
-            .timeout(Duration::from_secs(timeout_secs))
-            .user_agent(USER_AGENT)
-            .build()
-            .expect("http client");
-        Self { client, jar }
+        } else {
+            reqwest::redirect::Policy::none()
+        };
+        let build = |policy| {
+            reqwest::Client::builder()
+                .cookie_provider(jar.clone())
+                .redirect(policy)
+                .timeout(Duration::from_secs(timeout))
+                .user_agent(USER_AGENT)
+                .build()
+                .expect("http client")
+        };
+        let client = build(policy);
+        let no_redirect = build(reqwest::redirect::Policy::none());
+        Self { client, jar, no_redirect, follow_redirects }
     }
 
-    pub fn plain(timeout_secs: u64) -> Self {
-        Self::new(Arc::default(), true, timeout_secs)
+    pub fn plain(timeout: u64) -> Self {
+        Self::new(Arc::default(), true, timeout)
     }
 
-    pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<Resp> {
+    async fn execute(&self, request: reqwest::RequestBuilder) -> Result<Resp> {
         let resp = request.send().await?;
         let header = |name| resp.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok()).map(str::to_owned);
         let location = header(reqwest::header::LOCATION);
@@ -279,30 +346,136 @@ impl Http {
         Ok(Resp { status, url, location, content_type, body })
     }
 
+    /// Complete the aTrust PANWEB verify handshake and return the response for the mapped URL.
+    async fn verify_chain(&self, target: &str) -> Result<Option<Resp>> {
+        let mut current = target.to_owned();
+        for _ in 0..8 {
+            let resp = self.execute(self.no_redirect.get(&current)).await?;
+            let Some(next) = resp.redirect_target().filter(|_| resp.is_redirect()) else {
+                return Ok(Some(resp));
+            };
+            if webvpn::is_atrust_verify_url(&next) {
+                current = next;
+                continue;
+            }
+            if webvpn::is_vpn_gateway_url(&next) {
+                let mut portal = self.execute(self.no_redirect.get(&next)).await?;
+                for _ in 0..4 {
+                    let Some(more) = portal.redirect_target().filter(|_| portal.is_redirect()) else { break };
+                    if !webvpn::is_vpn_gateway_url(&more) {
+                        break;
+                    }
+                    portal = self.execute(self.no_redirect.get(&more)).await?;
+                }
+                return Ok(Some(portal));
+            }
+            // Verify succeeded: follow back to the mapped URL. PANWEB first appends `sdpAppCode` and then
+            // redirects to the clean URL, which finally sets `_zte_sid_`.
+            let mut next = next;
+            for _ in 0..4 {
+                let had_app_code =
+                    url::Url::parse(&next).ok().is_some_and(|u| u.query_pairs().any(|(k, _)| k == "sdpAppCode"));
+                let mapped = self.execute(self.no_redirect.get(&next)).await?;
+                if had_app_code
+                    && let Some(target) = mapped.redirect_target().filter(|_| mapped.is_redirect())
+                    && same_origin(&target, &next)
+                {
+                    next = target;
+                    continue;
+                }
+                return Ok(Some(mapped));
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    /// Prime a mapped subdomain's verify cookie with a harmless root GET instead of replaying a write as GET.
+    async fn prime_verify(&self, url: &str) -> Result<Option<Resp>> {
+        let Ok(mut probe) = url::Url::parse(url) else { return Ok(None) };
+        probe.set_path("/");
+        probe.set_query(None);
+        probe.set_fragment(None);
+        let resp = self.execute(self.no_redirect.get(probe.as_str())).await?;
+        let Some(target) =
+            resp.redirect_target().filter(|_| resp.is_redirect()).filter(|target| webvpn::is_atrust_verify_url(target))
+        else {
+            return Ok(None);
+        };
+        self.verify_chain(&target).await
+    }
+
+    async fn send_as(&self, request: reqwest::RequestBuilder, method: Option<reqwest::Method>) -> Result<Resp> {
+        let mut pending = Some(request);
+        for attempt in 0..3 {
+            let request = pending.take().expect("request");
+            let retry = request.try_clone();
+            let resp = self.execute(request).await?;
+            let Some(target) = resp
+                .redirect_target()
+                .filter(|_| resp.is_redirect())
+                .filter(|target| webvpn::is_atrust_verify_url(target))
+            else {
+                return Ok(resp);
+            };
+            let Some(retry) = retry else { return Ok(resp) };
+            let chain = if method == Some(reqwest::Method::GET) {
+                self.verify_chain(&target).await?
+            } else {
+                self.prime_verify(&resp.url).await?
+            };
+            let Some(chain) = chain else {
+                return self.execute(retry).await;
+            };
+            if webvpn::is_vpn_gateway_url(&chain.url) {
+                return Ok(chain);
+            }
+            if method == Some(reqwest::Method::GET) && (!self.follow_redirects || !chain.is_redirect()) {
+                return Ok(chain);
+            }
+            if attempt == 2 {
+                return self.execute(retry).await;
+            }
+            pending = Some(retry);
+        }
+        unreachable!("request returned in the final attempt")
+    }
+
+    pub async fn send(&self, request: reqwest::RequestBuilder) -> Result<Resp> {
+        self.send_as(request, None).await
+    }
+
+    pub async fn send_get(&self, request: reqwest::RequestBuilder) -> Result<Resp> {
+        self.send_as(request, Some(reqwest::Method::GET)).await
+    }
+
+    pub async fn send_post(&self, request: reqwest::RequestBuilder) -> Result<Resp> {
+        self.send_as(request, Some(reqwest::Method::POST)).await
+    }
+
     pub async fn get(&self, url: &str) -> Result<Resp> {
-        self.send(self.client.get(url)).await
+        self.send_get(self.client.get(url)).await
     }
 
     pub async fn get_query(&self, url: &str, query: &[(&str, &str)]) -> Result<Resp> {
-        self.send(self.client.get(url).query(query)).await
+        self.send_get(self.client.get(url).query(query)).await
     }
 
     pub async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<Resp> {
-        self.send(self.client.post(url).form(form)).await
+        self.send_post(self.client.post(url).form(form)).await
     }
 }
 
-/// Client carrying the persisted SSO/WebVPN cookies for `net`.
+/// Client carrying the persisted session cookies for `net`.
 pub fn http(app: &App, net: Net, follow_redirects: bool) -> Http {
-    let jar = Arc::new(Jar::default());
-    let state = load_state(app, &format!("sso:{}", net.as_str()));
-    if let Ok(cookies) = serde_json::from_value::<Vec<Cookie>>(state) {
-        *jar.cookies() = cookies;
-    }
+    let jar = match net {
+        Net::AtrustPanweb => app.atrust_jar.get_or_init(app),
+        _ => load_jar(app, net),
+    };
     Http::new(jar, follow_redirects, 25)
 }
 
-pub fn save_cookies(app: &App, net: Net, jar: &Jar) -> Result<()> {
+pub(super) fn save_cookies(app: &App, net: Net, jar: &Jar) -> Result<()> {
     let cookies = serde_json::to_value(jar.snapshot()).expect("cookies serialize");
     save_state(app, &format!("sso:{}", net.as_str()), &cookies)
 }
@@ -316,7 +489,8 @@ pub fn looks_like_login_page(text: &str) -> bool {
             || head.contains("id=\"fm1\""))
 }
 
-/// Whether the response landed on a login page or WebVPN gateway instead of the service.
+/// Whether the response landed on a login page or gateway instead of the service.
 pub fn is_auth_wall(resp: &Resp) -> bool {
-    looks_like_login_page(&resp.text()) || webvpn::is_vpn_gateway_url(&resp.url)
+    let text = resp.text();
+    looks_like_login_page(&text) || webvpn::is_vpn_gateway_url(&resp.url) || webvpn::looks_like_atrust_shortcut(&text)
 }

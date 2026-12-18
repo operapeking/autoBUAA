@@ -10,7 +10,7 @@ mod util;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
 use tokio::sync::Semaphore;
@@ -30,19 +30,41 @@ pub struct App {
     /// One lock per business module: scheduled tasks and manual actions never interleave.
     module_locks: [tokio::sync::Mutex<()>; modules::MODULES.len()],
     pub jobs: Semaphore,
-    pub inflight: Mutex<HashSet<i64>>,
-    pub heartbeat: Mutex<Option<Time>>,
+    inflight: Mutex<HashSet<i64>>,
+    heartbeat: Mutex<Option<Time>>,
     pub delivery: tokio::sync::Mutex<()>,
-    /// Serializes SSO logins across modules and the API.
+    /// Serializes logins across modules and the API.
     pub auth: tokio::sync::Mutex<()>,
     /// Cached i北航 native session for the native-login path.
     pub ibuaa: buaa::ibuaa::Cache,
+    /// Shared cookie jar for the aTrust PANWEB route.
+    pub atrust_jar: buaa::JarCache,
 }
 
 impl App {
+    pub fn has_module(&self, module: &str) -> bool {
+        modules::MODULES.contains(&module)
+    }
+
+    pub async fn try_lock(&self, module: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let index = modules::MODULES.iter().position(|m| *m == module)?;
+        Some(self.module_locks[index].lock().await)
+    }
+
     pub async fn lock(&self, module: &str) -> tokio::sync::MutexGuard<'_, ()> {
-        let index = modules::MODULES.iter().position(|m| *m == module).expect("known module");
-        self.module_locks[index].lock().await
+        self.try_lock(module).await.expect("known module")
+    }
+
+    pub fn heartbeat(&self) -> Option<Time> {
+        *self.heartbeat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_heartbeat(&self, at: Time) {
+        *self.heartbeat.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+    }
+
+    pub fn inflight(&self) -> MutexGuard<'_, HashSet<i64>> {
+        self.inflight.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn net(&self) -> Net {
@@ -89,7 +111,9 @@ async fn shutdown_signal() {
         }
     }
     #[cfg(not(unix))]
-    let _ = ctrl_c.await;
+    if let Err(e) = ctrl_c.await {
+        tracing::warn!("ctrl_c listener failed: {e}");
+    }
 }
 
 #[tokio::main]
@@ -117,11 +141,14 @@ async fn main() -> std::process::ExitCode {
         delivery: tokio::sync::Mutex::default(),
         auth: tokio::sync::Mutex::default(),
         ibuaa: Default::default(),
+        atrust_jar: Default::default(),
     });
     {
         let c = app.db.conn();
-        notify::seed_rules(&c).expect("seed notification rules");
-        modules::reconcile(&c, &[]).expect("reconcile schedules");
+        if let Err(e) = notify::seed_rules(&c).and_then(|_| modules::reconcile(&c, &[])) {
+            tracing::error!("数据库初始化失败，请删除 data 目录后重新启动: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
     }
     scheduler::start(app.clone(), scheduler::Hooks { blocker: modules::blocking_reason, runner: tasks::run_boxed });
 

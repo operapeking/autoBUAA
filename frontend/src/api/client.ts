@@ -2,7 +2,7 @@ export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
 }
-export type NetworkMode = 'direct' | 'webvpn';
+export type NetworkMode = 'direct' | 'webvpn' | 'atrust_panweb';
 export type CampusOption = '北京' | '学院路' | '沙河' | '杭州';
 export interface ModuleConfigItem {
   module: string;
@@ -116,7 +116,6 @@ export interface ExecutionItem {
   started_at?: string | null;
   finished_at?: string | null;
   next_retry_at?: string | null;
-  resume_at?: string | null;
   wait_reason?: string | null;
   error_message?: string | null;
   id: number;
@@ -141,7 +140,7 @@ export interface NotificationRule {
   event_type: string;
   module: string;
   enabled: boolean;
-  advance_minutes: number;
+  advance: number;
   description: string;
 }
 export interface NotificationChannel {
@@ -151,6 +150,13 @@ export interface NotificationChannel {
   server_url: string;
   has_device_key: boolean;
   extra: { group?: string; sound?: string };
+}
+export interface NotificationChannelUpdate {
+  enabled: boolean;
+  server_url?: string;
+  device_key?: string;
+  group?: string;
+  sound?: string;
 }
 let onUnauthorized: (() => void) | undefined;
 export function setUnauthorizedHandler(handler: () => void) {
@@ -229,10 +235,10 @@ export const api = {
   },
   notifications: {
     channels: () => request<NotificationChannel[]>('/notifications/channels'),
-    updateChannel: (id: number, payload: unknown) => put(`/notifications/channels/${id}`, payload),
+    updateChannel: (id: number, payload: NotificationChannelUpdate) => put(`/notifications/channels/${id}`, payload),
     test: (id: number) => post<{ ok: boolean; message?: string }>(`/notifications/channels/${id}/test`),
     rules: () => request<NotificationRule[]>('/notifications/rules'),
-    updateRule: (id: number, payload: { enabled: boolean; advance_minutes: number }) =>
+    updateRule: (id: number, payload: { enabled: boolean; advance: number }) =>
       put(`/notifications/rules/${id}`, payload),
     events: (module = '') =>
       request<NotificationEvent[]>(`/notifications/events?limit=40&module=${encodeURIComponent(module)}`),

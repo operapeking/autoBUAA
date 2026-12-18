@@ -56,7 +56,7 @@ function time(value: string) {
             @click="open = open === course.course_sched_id ? '' : course.course_sched_id"
           >
             <QrCodeIcon />
-            <span>{{ open === course.course_sched_id ? '收起二维码' : '扫码签到' }}</span>
+            <span>{{ open === course.course_sched_id ? '关闭二维码' : '扫码签到' }}</span>
           </Button>
         </div>
         <ClassroomQr

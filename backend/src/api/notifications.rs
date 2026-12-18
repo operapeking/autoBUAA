@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Admin, ApiError, ApiResult, AppRef, ListQuery};
 use crate::notify::{self, Bark, Notice, RULES};
-use crate::util::{from_ms, iso, random_hex};
+use crate::util::{from_epoch, iso, random_hex};
 use crate::{App, modules};
 
 pub fn routes() -> Router<AppRef> {
@@ -86,7 +86,7 @@ async fn channel_test(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>) 
         format!("test:{id}:{}", random_hex(8)),
         "system",
         "autoBUAA 测试推送",
-        "收到这条消息说明 Bark 通知配置正常。",
+        "Bark 通知配置正常。",
     );
     let event_id = notify::publish(&app.db.conn(), &notice)?.ok_or_else(|| ApiError::bad("创建测试通知事件失败"))?;
     let status = notify::deliver(&app, event_id).await?.unwrap_or_else(|| "unknown".into());
@@ -103,12 +103,12 @@ fn rule_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "event_type": event_type,
         "module": module,
         "enabled": r.get::<_, bool>(3)?,
-        "advance_minutes": r.get::<_, i64>(4)?,
+        "advance": r.get::<_, i64>(4)?,
         "description": description,
     }))
 }
 
-const RULE_COLUMNS: &str = "id, event_type, module, enabled, advance_minutes";
+const RULE_COLUMNS: &str = "id, event_type, module, enabled, advance";
 
 async fn rules(_: Admin, State(app): State<AppRef>) -> ApiResult {
     let c = app.db.conn();
@@ -123,7 +123,7 @@ async fn rules(_: Admin, State(app): State<AppRef>) -> ApiResult {
 struct RuleUpdate {
     enabled: bool,
     #[serde(default = "default_advance")]
-    advance_minutes: i64,
+    advance: i64,
 }
 
 fn default_advance() -> i64 {
@@ -131,28 +131,25 @@ fn default_advance() -> i64 {
 }
 
 async fn rule_update(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>, Json(p): Json<RuleUpdate>) -> ApiResult {
-    if !(0..=180).contains(&p.advance_minutes) {
-        return Err(ApiError::bad("提前分钟数需在 0 到 180 之间"));
+    if !(0..=180).contains(&p.advance) {
+        return Err(ApiError::bad("提前量无效"));
     }
     let mut c = app.db.conn();
     let tx = c.transaction()?;
     let old: Option<(String, String, bool, i64)> = tx
-        .query_row(
-            "SELECT event_type, module, enabled, advance_minutes FROM notification_rules WHERE id = ?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        .query_row("SELECT event_type, module, enabled, advance FROM notification_rules WHERE id = ?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
     let (event_type, module, enabled, advance) = old.ok_or_else(|| ApiError::not_found("通知规则不存在"))?;
     tx.execute(
-        "UPDATE notification_rules SET enabled = ?, advance_minutes = ? WHERE id = ?",
-        params![p.enabled, p.advance_minutes, id],
+        "UPDATE notification_rules SET enabled = ?, advance = ? WHERE id = ?",
+        params![p.enabled, p.advance, id],
     )?;
     // Course reminders are planned during refreshes; rebuild them with the new timing.
     if !p.enabled && notify::REMINDER_EVENTS.contains(&event_type.as_str()) {
         notify::expire(&tx, "module = ? AND event_type = ?", [&module, &event_type])?;
-    } else if (enabled != p.enabled || advance != p.advance_minutes) && matches!(module.as_str(), "classroom" | "boya")
-    {
+    } else if (enabled != p.enabled || advance != p.advance) && matches!(module.as_str(), "classroom" | "boya") {
         modules::request_refresh(&tx, &module)?;
     }
     let row = tx.query_row(&format!("SELECT {RULE_COLUMNS} FROM notification_rules WHERE id = ?"), [id], rule_json)?;
@@ -171,7 +168,7 @@ async fn events(_: Admin, State(app): State<AppRef>, Query(q): Query<ListQuery>)
         .query_map(params![q.module(), q.status(), q.limit()], |r| {
             let status: String = r.get(7)?;
             let last_error: Option<String> = r.get(13)?;
-            let attempted = from_ms(r.get(12)?);
+            let attempted = from_epoch(r.get(12)?);
             let deliveries: Vec<Value> = attempted
                 .map(|at| {
                     json!({
@@ -192,9 +189,9 @@ async fn events(_: Admin, State(app): State<AppRef>, Query(q): Query<ListQuery>)
                 "body": r.get::<_, String>(6)?,
                 "status": status,
                 "attempts": r.get::<_, i64>(8)?,
-                "next_retry_at": iso(from_ms(r.get(9)?)),
-                "expires_at": iso(from_ms(r.get(10)?)),
-                "created_at": iso(from_ms(r.get(11)?)),
+                "next_retry_at": iso(from_epoch(r.get(9)?)),
+                "expires_at": iso(from_epoch(r.get(10)?)),
+                "created_at": iso(from_epoch(r.get(11)?)),
                 "deliveries": deliveries,
             }))
         })?

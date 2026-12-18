@@ -11,55 +11,11 @@ use serde_json::Value;
 
 use crate::App;
 use crate::notify::{self, Notice};
-use crate::util::{Time, from_ms, ms, now, tz};
+use crate::util::{Time, epoch, from_epoch, now, tz};
 
 const QUERY_RETRY_DELAYS: [i64; 3] = [5, 15, 45];
 const EXPIRED: &str = "已超过任务有效时间";
 pub const CONFIRM_STAGE: &str = "confirm";
-
-/// Kinds of business work that can be scheduled. Handlers live in `tasks`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskType {
-    ClassroomSync,
-    BoyaSync,
-    YgdkSync,
-    TdSync,
-    BoyaSelect,
-    BoyaSignin,
-    BoyaSignout,
-}
-
-impl TaskType {
-    const ALL: [TaskType; 7] = [
-        Self::ClassroomSync,
-        Self::BoyaSync,
-        Self::YgdkSync,
-        Self::TdSync,
-        Self::BoyaSelect,
-        Self::BoyaSignin,
-        Self::BoyaSignout,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClassroomSync => "classroom.sync_today",
-            Self::BoyaSync => "boya.sync_courses",
-            Self::YgdkSync => "ygdk.sync_overview",
-            Self::TdSync => "td.sync_overview",
-            Self::BoyaSelect => "boya.auto_select",
-            Self::BoyaSignin => "boya.auto_signin",
-            Self::BoyaSignout => "boya.auto_signout",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.as_str() == s)
-    }
-
-    pub fn module(self) -> &'static str {
-        self.as_str().split('.').next().unwrap()
-    }
-}
 
 /// Task handler dispatch wired in by the composition root.
 pub type Runner = fn(Arc<App>, Ctx) -> Pin<Box<dyn Future<Output = TaskResult> + Send>>;
@@ -76,29 +32,29 @@ pub struct Hooks {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Trigger {
     Interval {
-        seconds: i64,
+        interval: i64,
     },
-    /// Every day at "HH:MM" Shanghai time.
+    /// Daily at the configured Shanghai time.
     Daily {
         time: String,
     },
-    /// Poll every `poll_seconds` between `start` and `end`.
+    /// Poll at intervals between `start` and `end`.
     Window {
         start: Time,
         end: Time,
-        poll_seconds: i64,
+        poll: i64,
     },
 }
 
 impl Trigger {
-    pub fn window(start: Time, end: Time, poll_seconds: i64) -> Self {
-        Self::Window { start, end, poll_seconds }
+    pub fn window(start: Time, end: Time, poll: i64) -> Self {
+        Self::Window { start, end, poll }
     }
 
     /// Next run at or after (`inclusive`) / strictly after `after`.
-    pub fn next_run(&self, after: Time, inclusive: bool) -> Option<Time> {
+    fn next_run(&self, after: Time, inclusive: bool) -> Option<Time> {
         match self {
-            Self::Interval { seconds } => Some(if inclusive { after } else { after + Duration::seconds(*seconds) }),
+            Self::Interval { interval } => Some(if inclusive { after } else { after + Duration::seconds(*interval) }),
             Self::Daily { time } => {
                 let tod = NaiveTime::parse_from_str(time, "%H:%M").ok()?;
                 let local = after.with_timezone(&tz());
@@ -108,14 +64,14 @@ impl Trigger {
                 let next = if ok { today } else { at(local.date_naive().succ_opt()?)? };
                 Some(next.to_utc())
             }
-            Self::Window { start, end, poll_seconds } => {
+            Self::Window { start, end, poll } => {
                 if after >= *end {
                     return None;
                 }
                 if after < *start || (inclusive && after == *start) {
                     return Some(*start);
                 }
-                let step = Duration::seconds(*poll_seconds);
+                let step = Duration::seconds(*poll);
                 let elapsed = (after - *start).num_milliseconds() / step.num_milliseconds();
                 let mut candidate = *start + step * elapsed as i32;
                 if candidate < after || (!inclusive && candidate <= after) {
@@ -127,10 +83,10 @@ impl Trigger {
     }
 
     /// Validity deadline of a run scheduled for `at`.
-    pub fn deadline(&self, at: Time) -> Time {
+    fn deadline(&self, at: Time) -> Time {
         match self {
             Self::Window { end, .. } => *end,
-            Self::Interval { seconds } => at + Duration::seconds((*seconds).max(60)),
+            Self::Interval { interval } => at + Duration::seconds((*interval).max(60)),
             Self::Daily { .. } => at + Duration::minutes(15),
         }
     }
@@ -141,14 +97,15 @@ pub fn upsert_schedule(
     c: &Connection,
     key: &str,
     name: &str,
-    task: TaskType,
+    task_type: &str,
+    module: &str,
     params: &Value,
     trigger: &Trigger,
 ) -> rusqlite::Result<(i64, String)> {
     let now = now();
     let next = trigger.next_run(now, true);
     let status = "enabled";
-    let trigger_json = serde_json::to_string(trigger).unwrap();
+    let trigger_json = serde_json::to_string(trigger).expect("trigger serializes");
     let existing: Option<(i64, String, String, String)> = c
         .query_row("SELECT id, params, trigger, status FROM schedules WHERE key = ?", [key], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -161,13 +118,13 @@ pub fn upsert_schedule(
             params![
                 key,
                 name,
-                task.as_str(),
-                task.module(),
+                task_type,
+                module,
                 params.to_string(),
                 trigger_json,
                 status,
-                next.map(ms),
-                ms(now)
+                next.map(epoch),
+                epoch(now)
             ],
         )?;
         return Ok((c.last_insert_rowid(), status.into()));
@@ -182,7 +139,7 @@ pub fn upsert_schedule(
     c.execute(
         "UPDATE schedules SET name = ?, params = ?, trigger = ?, version = version + 1, status = ?, next_run_at = ?,
          blocking_reason = NULL WHERE id = ?",
-        params![name, params.to_string(), trigger_json, status, next.map(ms), id],
+        params![name, params.to_string(), trigger_json, status, next.map(epoch), id],
     )?;
     Ok((id, status.into()))
 }
@@ -193,7 +150,7 @@ pub fn cancel_active(c: &Connection, filter: &str, params: impl rusqlite::Params
         &format!(
             "UPDATE executions SET status = 'cancelled', retry_at = NULL, finished_at = {}
              WHERE status IN ('pending', 'waiting', 'pending_confirm') AND {filter}",
-            ms(now())
+            epoch(now())
         ),
         params,
     )?;
@@ -203,6 +160,14 @@ pub fn cancel_active(c: &Connection, filter: &str, params: impl rusqlite::Params
 pub fn cancel_schedule(c: &Connection, id: i64) -> rusqlite::Result<()> {
     c.execute("UPDATE schedules SET status = 'cancelled', next_run_at = NULL WHERE id = ?", [id])?;
     cancel_active(c, "schedule_id = ?", [id])
+}
+
+pub fn cancel_schedule_by_key(c: &Connection, key: &str) -> rusqlite::Result<()> {
+    let id: Option<i64> = c.query_row("SELECT id FROM schedules WHERE key = ?", [key], |r| r.get(0)).optional()?;
+    if let Some(id) = id {
+        cancel_schedule(c, id)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -251,9 +216,9 @@ impl TaskResult {
     }
 
     /// Wait and retry later in the same execution.
-    pub fn wait(summary: impl Into<String>, seconds: i64) -> Self {
+    pub fn wait(summary: impl Into<String>, delay: i64) -> Self {
         let summary = summary.into();
-        Self { wait_reason: Some(summary.clone()), ..Self::wait_until(summary, now() + Duration::seconds(seconds)) }
+        Self { wait_reason: Some(summary.clone()), ..Self::wait_until(summary, now() + Duration::seconds(delay)) }
     }
 
     pub fn wait_until(summary: impl Into<String>, at: Time) -> Self {
@@ -280,7 +245,8 @@ impl TaskResult {
 pub struct Ctx {
     pub execution_id: i64,
     pub schedule_id: i64,
-    pub task: TaskType,
+    pub task_type: String,
+    pub module: String,
     pub stage: String,
     pub params: Value,
     pub data: Value,
@@ -325,7 +291,7 @@ fn execution_row(r: &Row) -> rusqlite::Result<Execution> {
         stage: r.get(6)?,
         data: r.get(7)?,
         retry_count: r.get(8)?,
-        deadline_at: from_ms(r.get(9)?),
+        deadline_at: from_epoch(r.get(9)?),
     })
 }
 
@@ -376,7 +342,7 @@ fn expire_execution(c: &Connection, ex: &Execution, sched: &Schedule, error: Opt
     c.execute(
         "UPDATE executions SET status = 'expired', finished_at = ?, retry_at = NULL, result_summary = ?,
          error_message = COALESCE(?, error_message) WHERE id = ?",
-        params![ms(now()), EXPIRED, error, ex.id],
+        params![epoch(now()), EXPIRED, error, ex.id],
     )?;
     publish_failure(c, sched, &ex.module, ex.id, EXPIRED)?;
     if matches!(sched.trigger, Some(Trigger::Window { .. })) {
@@ -390,7 +356,7 @@ fn expire_execution(c: &Connection, ex: &Execution, sched: &Schedule, error: Opt
 }
 
 /// Recover executions interrupted by a restart and close windows that ended meanwhile.
-pub fn recover(app: &App) -> rusqlite::Result<()> {
+fn recover(app: &App) -> rusqlite::Result<()> {
     let mut c = app.db.conn();
     let tx = c.transaction()?;
     let now = now();
@@ -407,14 +373,14 @@ pub fn recover(app: &App) -> rusqlite::Result<()> {
             _ => {
                 tx.execute(
                     "UPDATE executions SET status = 'pending', retry_at = ?, wait_reason = '服务重启，等待重新执行' WHERE id = ?",
-                    params![ms(now), ex.id],
+                    params![epoch(now), ex.id],
                 )?;
             }
         }
     }
     let stale: Vec<(i64, String)> = tx
         .prepare("SELECT id, trigger FROM schedules WHERE status = 'enabled' AND next_run_at < ?")?
-        .query_map([ms(now)], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([epoch(now)], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, trigger) in stale {
         if let Ok(Trigger::Window { end, .. }) = serde_json::from_str(&trigger)
@@ -427,7 +393,7 @@ pub fn recover(app: &App) -> rusqlite::Result<()> {
             )?;
         }
     }
-    let cutoff = ms(now - Duration::days(60));
+    let cutoff = epoch(now - Duration::days(60));
     tx.execute("DELETE FROM executions WHERE finished_at < ?", [cutoff])?;
     tx.execute("DELETE FROM notifications WHERE created_at < ? AND status != 'pending'", [cutoff])?;
     tx.commit()
@@ -440,7 +406,7 @@ fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time, hooks: Hooks
         return Ok(None);
     };
     let next = trigger.next_run(now.max(due_at), false);
-    c.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", params![next.map(ms), sched.id])?;
+    c.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", params![next.map(epoch), sched.id])?;
     let (task_type, module) = (&sched.task_type, &sched.module);
     let scheduled_for = if matches!(trigger, Trigger::Window { .. }) { due_at } else { now };
     let deadline = trigger.deadline(scheduled_for);
@@ -454,10 +420,10 @@ fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time, hooks: Hooks
                 task_type,
                 module,
                 status,
-                ms(scheduled_for),
-                ms(deadline),
-                (status == "pending").then(|| ms(now)),
-                (status == "expired").then(|| ms(now)),
+                epoch(scheduled_for),
+                epoch(deadline),
+                (status == "pending").then(|| epoch(now)),
+                (status == "expired").then(|| epoch(now)),
                 (status == "expired").then_some(EXPIRED),
             ],
         )
@@ -488,20 +454,24 @@ fn claim(c: &Connection, sched: &Schedule, due_at: Time, now: Time, hooks: Hooks
 }
 
 /// One scheduler cycle: claim due schedules and executions, spawn them, send notifications.
-pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
+async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
     let now = now();
-    *app.heartbeat.lock().unwrap() = Some(now);
+    app.set_heartbeat(now);
     let claimed = {
         let mut c = app.db.conn();
         let tx = c.transaction()?;
         let mut claimed = vec![];
         let due: Vec<(i64, i64)> = tx
             .prepare("SELECT id, next_run_at FROM schedules WHERE status = 'enabled' AND next_run_at <= ? ORDER BY next_run_at, id")?
-            .query_map([ms(now)], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([epoch(now)], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (id, due_at) in due {
+            let Some(due_at) = from_epoch(Some(due_at)) else {
+                tracing::warn!("invalid next_run_at for schedule {id}");
+                continue;
+            };
             if let Some(sched) = load_schedule(&tx, id)? {
-                claimed.extend(claim(&tx, &sched, from_ms(Some(due_at)).unwrap(), now, hooks)?);
+                claimed.extend(claim(&tx, &sched, due_at, now, hooks)?);
             }
         }
         let retries: Vec<Execution> = tx
@@ -509,9 +479,9 @@ pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
                 "SELECT {EXECUTION_COLUMNS} FROM executions WHERE status IN ('pending', 'pending_confirm', 'waiting')
                  AND (retry_at IS NULL OR retry_at <= ?) ORDER BY id LIMIT 20"
             ))?
-            .query_map([ms(now)], execution_row)?
+            .query_map([epoch(now)], execution_row)?
             .collect::<rusqlite::Result<_>>()?;
-        let mut skip = app.inflight.lock().unwrap().clone();
+        let mut skip = app.inflight().clone();
         skip.extend(claimed.iter().copied());
         for ex in retries.into_iter().filter(|ex| !skip.contains(&ex.id)) {
             let Some(sched) = load_schedule(&tx, ex.schedule_id)? else { continue };
@@ -526,7 +496,7 @@ pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
                 tx.execute("UPDATE schedules SET blocking_reason = ? WHERE id = ?", params![reason, sched.id])?;
                 tx.execute(
                     "UPDATE executions SET status = 'waiting', wait_reason = ?, retry_at = ? WHERE id = ?",
-                    params![reason, ms(now + Duration::seconds(30)), ex.id],
+                    params![reason, epoch(now + Duration::seconds(30)), ex.id],
                 )?;
                 continue;
             }
@@ -536,7 +506,7 @@ pub async fn tick(app: &Arc<App>, hooks: Hooks) -> rusqlite::Result<()> {
         claimed
     };
     for id in claimed {
-        if app.inflight.lock().unwrap().insert(id) {
+        if app.inflight().insert(id) {
             let app = app.clone();
             tokio::spawn(async move {
                 let _guard = InflightGuard(app.clone(), id);
@@ -554,38 +524,47 @@ struct InflightGuard(Arc<App>, i64);
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.inflight.lock().unwrap().remove(&self.1);
+        self.0.inflight().remove(&self.1);
     }
+}
+
+fn prepare_execution(app: &App, id: i64) -> rusqlite::Result<Option<Ctx>> {
+    let c = app.db.conn();
+    let Some(ex) = load_execution(&c, id)? else { return Ok(None) };
+    let Some(sched) = load_schedule(&c, ex.schedule_id)? else { return Ok(None) };
+    if !matches!(ex.status.as_str(), "pending" | "pending_confirm" | "waiting") || sched.status == "cancelled" {
+        return Ok(None);
+    }
+    if ex.deadline_at.is_some_and(|d| now() >= d) {
+        expire_execution(&c, &ex, &sched, None)?;
+        return Ok(None);
+    }
+    if !app.has_module(&ex.module) {
+        tracing::warn!("unknown module {} for execution {id}", ex.module);
+        return Ok(None);
+    }
+    c.execute(
+        "UPDATE executions SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?",
+        params![epoch(now()), id],
+    )?;
+    Ok(Some(Ctx {
+        execution_id: id,
+        schedule_id: sched.id,
+        task_type: ex.task_type,
+        module: ex.module,
+        stage: ex.stage,
+        params: serde_json::from_str(&sched.params).unwrap_or_default(),
+        data: serde_json::from_str(&ex.data).unwrap_or_default(),
+    }))
 }
 
 async fn execute(app: &Arc<App>, id: i64, hooks: Hooks) -> rusqlite::Result<()> {
     let _permit = app.jobs.acquire().await.expect("semaphore open");
-    let ctx = {
-        let c = app.db.conn();
-        let Some(ex) = load_execution(&c, id)? else { return Ok(()) };
-        let Some(sched) = load_schedule(&c, ex.schedule_id)? else { return Ok(()) };
-        if !matches!(ex.status.as_str(), "pending" | "pending_confirm" | "waiting") || sched.status == "cancelled" {
-            return Ok(());
-        }
-        if ex.deadline_at.is_some_and(|d| now() >= d) {
-            return expire_execution(&c, &ex, &sched, None);
-        }
-        let Some(task) = TaskType::parse(&ex.task_type) else { return Ok(()) };
-        c.execute(
-            "UPDATE executions SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?",
-            params![ms(now()), id],
-        )?;
-        Ctx {
-            execution_id: id,
-            schedule_id: sched.id,
-            task,
-            stage: ex.stage,
-            params: serde_json::from_str(&sched.params).unwrap_or_default(),
-            data: serde_json::from_str(&ex.data).unwrap_or_default(),
-        }
-    };
+    let Some(ctx) = prepare_execution(app, id)? else { return Ok(()) };
 
-    let _module = app.lock(ctx.task.module()).await;
+    let Some(_module) = app.try_lock(&ctx.module).await else {
+        return Ok(());
+    };
     {
         let c = app.db.conn();
         let (Some(ex), Some(sched)) = (load_execution(&c, id)?, load_schedule(&c, ctx.schedule_id)?) else {
@@ -598,7 +577,7 @@ async fn execute(app: &Arc<App>, id: i64, hooks: Hooks) -> rusqlite::Result<()> 
         if blocked.is_some() || sched.status != "enabled" || sched.version != ex.version {
             c.execute(
                 "UPDATE executions SET status = 'cancelled', finished_at = ?, result_summary = ?, retry_at = NULL WHERE id = ?",
-                params![ms(now()), blocked.as_deref().unwrap_or("计划已停止"), id],
+                params![epoch(now()), blocked.as_deref().unwrap_or("计划已停止"), id],
             )?;
             return Ok(());
         }
@@ -606,10 +585,10 @@ async fn execute(app: &Arc<App>, id: i64, hooks: Hooks) -> rusqlite::Result<()> 
             return expire_execution(&c, &ex, &sched, None);
         }
     }
-    tracing::debug!("executing task {id} ({})", ctx.task.as_str());
-    let task = ctx.task;
+    let task_type = ctx.task_type.clone();
+    tracing::debug!("executing task {id} ({task_type})");
     let result = (hooks.runner)(app.clone(), ctx).await;
-    tracing::debug!("task {id} ({}): {}", task.as_str(), result.summary);
+    tracing::debug!("task {id} ({task_type}): {}", result.summary);
     finalize(app, id, result)?;
     drop(_module);
     notify::dispatch_due(app).await
@@ -624,7 +603,7 @@ fn finalize(app: &App, id: i64, result: TaskResult) -> rusqlite::Result<()> {
     if sched.version != ex.version || sched.status == "cancelled" {
         tx.execute(
             "UPDATE executions SET status = 'cancelled', finished_at = ?, retry_at = NULL WHERE id = ?",
-            params![ms(now), id],
+            params![epoch(now), id],
         )?;
         return tx.commit();
     }
@@ -671,7 +650,7 @@ fn finalize(app: &App, id: i64, result: TaskResult) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE executions SET status = ?, stage = ?, retry_at = ?, retry_count = ?, wait_reason = ?, result_summary = ?,
          error_message = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END WHERE id = ?",
-        params![status, stage, retry_at.map(ms), retry_count, wait_reason, result.summary, error, finished, ms(now), id],
+        params![status, stage, retry_at.map(epoch), retry_count, wait_reason, result.summary, error, finished, epoch(now), id],
     )?;
     tx.execute(
         "UPDATE schedules SET last_result_status = ?, last_result_summary = ?,

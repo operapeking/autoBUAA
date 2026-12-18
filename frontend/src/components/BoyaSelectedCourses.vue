@@ -58,7 +58,7 @@ function drop(course: BoyaCourse) {
   <Card aria-labelledby="boya-selected-title">
     <CardHeader>
       <CardTitle id="boya-selected-title">已选课程</CardTitle>
-      <CardAction class="text-sm text-muted-foreground">{{ courses.length }} 门</CardAction>
+      <CardAction class="text-sm text-muted-foreground">{{ courses.length }}</CardAction>
     </CardHeader>
     <CardContent>
       <p v-if="!courses.length" class="py-10 text-center text-sm text-muted-foreground">暂无已选课程</p>

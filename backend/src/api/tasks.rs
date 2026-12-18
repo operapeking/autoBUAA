@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde_json::json;
 
 use super::{Admin, ApiResult, AppRef, ListQuery};
-use crate::util::{from_ms, iso};
+use crate::util::{from_epoch, iso};
 
 pub fn routes() -> Router<AppRef> {
     Router::new().route("/tasks/schedules", get(schedules)).route("/tasks/executions", get(executions))
@@ -30,7 +30,7 @@ async fn schedules(_: Admin, State(app): State<AppRef>, Query(q): Query<ListQuer
                 "module": r.get::<_, String>(3)?,
                 "business_key": r.get::<_, String>(4)?,
                 "status": r.get::<_, String>(5)?,
-                "next_run_at": iso(from_ms(r.get(6)?)),
+                "next_run_at": iso(from_epoch(r.get(6)?)),
                 "last_result_status": r.get::<_, Option<String>>(7)?,
                 "last_result_summary": r.get::<_, Option<String>>(8)?,
                 "blocking_reason": r.get::<_, Option<String>>(9)?,
@@ -47,7 +47,7 @@ async fn executions(_: Admin, State(app): State<AppRef>, Query(q): Query<ListQue
                 finished_at, retry_at, wait_reason, result_summary, error_message
          FROM executions WHERE (?1 = '' OR module = ?1) AND (?2 = '' OR status = ?2) ORDER BY id DESC LIMIT ?3",
     )?;
-    let time = |r: &rusqlite::Row, i| r.get::<_, Option<i64>>(i).map(|v| iso(from_ms(v)));
+    let time = |r: &rusqlite::Row, i| r.get::<_, Option<i64>>(i).map(|v| iso(from_epoch(v)));
     let rows = stmt
         .query_map(params![q.module(), q.status(), q.limit()], |r| {
             Ok(json!({

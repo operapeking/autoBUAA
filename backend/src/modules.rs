@@ -11,11 +11,61 @@ use crate::App;
 use crate::buaa::{self, BuaaError, Result, boya, classroom, td, ygdk};
 use crate::db;
 use crate::notify::{self, Notice, REMINDER_EVENTS};
-use crate::scheduler::{TaskType, Trigger, cancel_active, cancel_schedule, upsert_schedule};
+use crate::scheduler::{Trigger, cancel_active, cancel_schedule, cancel_schedule_by_key, upsert_schedule};
 use crate::util::{Time, fmt_sh, now, now_sh, parse_sh, tz};
 
 pub const MODULES: [&str; 4] = ["classroom", "boya", "ygdk", "td"];
+pub const BOYA_SELECT_POLL_SECS: i64 = 600;
+
+/// Kinds of business work that can be scheduled. Handlers live in `tasks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskType {
+    ClassroomSync,
+    ClassroomAutoSign,
+    BoyaSync,
+    YgdkSync,
+    TdSync,
+    BoyaSelect,
+    BoyaSignin,
+    BoyaSignout,
+}
+
+impl TaskType {
+    const ALL: [TaskType; 8] = [
+        Self::ClassroomSync,
+        Self::ClassroomAutoSign,
+        Self::BoyaSync,
+        Self::YgdkSync,
+        Self::TdSync,
+        Self::BoyaSelect,
+        Self::BoyaSignin,
+        Self::BoyaSignout,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassroomSync => "classroom.sync_today",
+            Self::ClassroomAutoSign => "classroom.auto_signin",
+            Self::BoyaSync => "boya.sync_courses",
+            Self::YgdkSync => "ygdk.sync_overview",
+            Self::TdSync => "td.sync_overview",
+            Self::BoyaSelect => "boya.auto_select",
+            Self::BoyaSignin => "boya.auto_signin",
+            Self::BoyaSignout => "boya.auto_signout",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    pub fn module(self) -> &'static str {
+        self.as_str().split('.').next().expect("task type has module prefix")
+    }
+}
 const COURSE_REMINDERS: [&str; 3] = ["signup_reminder", "signin_reminder", "signout_reminder"];
+const CLASSROOM_SIGNIN_BEFORE: i64 = 2;
+const CLASSROOM_SIGNIN_AFTER: i64 = 30;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ModuleState {
@@ -27,12 +77,13 @@ pub struct ModuleState {
 
 fn defaults(module: &str) -> Map<String, Value> {
     let v = match module {
+        "classroom" => json!({"auto_sign": true}),
         "boya" => json!({"auto_sign": true, "filter_by_campus": true}),
         "ygdk" => json!({"reminder_time": "18:00"}),
         "td" => json!({"term_target": 32}),
         _ => json!({}),
     };
-    v.as_object().cloned().unwrap()
+    v.as_object().cloned().expect("module defaults object")
 }
 
 /// Merge `update` over the module's settings, rejecting unknown keys and invalid values.
@@ -65,12 +116,16 @@ pub fn validate_config(
 }
 
 pub fn get_module(c: &Connection, module: &str) -> ModuleState {
-    db::get(c, &format!("module:{module}")).unwrap_or_else(|| ModuleState {
+    let mut state = db::get(c, &format!("module:{module}")).unwrap_or_else(|| ModuleState {
         config: defaults(module),
         health_status: "unknown".into(),
         last_error: None,
         last_checked_at: None,
-    })
+    });
+    for (key, value) in defaults(module) {
+        state.config.entry(key).or_insert(value);
+    }
+    state
 }
 
 pub fn put_module(c: &Connection, module: &str, state: &ModuleState) -> rusqlite::Result<()> {
@@ -81,7 +136,7 @@ fn flag(state: &ModuleState, key: &str) -> bool {
     state.config.get(key).and_then(Value::as_bool).unwrap_or(true)
 }
 
-pub fn set_health(c: &Connection, module: &str, error: Option<&str>) -> rusqlite::Result<()> {
+fn set_health(c: &Connection, module: &str, error: Option<&str>) -> rusqlite::Result<()> {
     let mut state = get_module(c, module);
     state.health_status = if error.is_some() { "error" } else { "healthy" }.into();
     state.last_error = error.map(str::to_owned);
@@ -101,15 +156,15 @@ pub fn blocking_reason(c: &Connection) -> Option<String> {
     if account.student_id.is_empty() || account.password.is_none() {
         Some("校园账号尚未配置".into())
     } else if account.auth_status == "captcha_required" {
-        Some("统一认证需要输入验证码，已暂停业务任务".into())
+        Some("统一认证需要验证码，已暂停业务任务".into())
     } else {
         None
     }
 }
 
-/// The periodic refresh schedule of each module: classroom and boya hourly, ygdk and td daily.
+/// The periodic refresh schedule of each module.
 fn refresh_plan(module: &str, state: &ModuleState) -> (TaskType, &'static str, Trigger) {
-    let interval = |seconds| Trigger::Interval { seconds };
+    let interval = |period| Trigger::Interval { interval: period };
     match module {
         "classroom" => (TaskType::ClassroomSync, "课堂课程更新", interval(3600)),
         "boya" => (TaskType::BoyaSync, "博雅课程更新", interval(3600)),
@@ -131,7 +186,8 @@ pub fn reconcile(c: &Connection, rebuild: &[&str]) -> rusqlite::Result<()> {
     for module in MODULES {
         let state = get_module(c, module);
         let (task, name, trigger) = refresh_plan(module, &state);
-        let (refresh_id, _) = upsert_schedule(c, &refresh_key(task), name, task, &json!({}), &trigger)?;
+        let (refresh_id, _) =
+            upsert_schedule(c, &refresh_key(task), name, task.as_str(), task.module(), &json!({}), &trigger)?;
         if !rebuild.contains(&module) {
             continue;
         }
@@ -157,7 +213,7 @@ pub fn request_refresh(c: &Connection, module: &str) -> rusqlite::Result<()> {
     let (task, ..) = refresh_plan(module, &get_module(c, module));
     c.execute(
         "UPDATE schedules SET next_run_at = ? WHERE key = ? AND status = 'enabled'",
-        params![crate::util::ms(now()), refresh_key(task)],
+        params![crate::util::epoch(now()), refresh_key(task)],
     )
     .map(drop)
 }
@@ -175,13 +231,13 @@ struct CourseRefresh<'a> {
 impl<'a> CourseRefresh<'a> {
     fn new(c: &'a Connection, module: &'static str) -> rusqlite::Result<Self> {
         let rules = c
-            .prepare("SELECT event_type, enabled, advance_minutes FROM notification_rules WHERE module = ?")?
+            .prepare("SELECT event_type, enabled, advance FROM notification_rules WHERE module = ?")?
             .query_map([module], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self { c, module, rules, windows: HashSet::new(), reminders: HashSet::new() })
     }
 
-    /// Queue a reminder `advance` minutes before `starts_at`, reviving one whose time moved.
+    /// Queue a reminder `advance` before `starts_at`, reviving one whose time moved.
     fn remind(
         &mut self,
         event_type: &'static str,
@@ -214,7 +270,7 @@ impl<'a> CourseRefresh<'a> {
         start: Time,
         end: Time,
     ) -> rusqlite::Result<()> {
-        upsert_schedule(self.c, &key, &name, task, &params, &Trigger::window(start, end, 30))?;
+        upsert_schedule(self.c, &key, &name, task.as_str(), task.module(), &params, &Trigger::window(start, end, 30))?;
         self.windows.insert(key);
         Ok(())
     }
@@ -294,47 +350,95 @@ fn parse_classroom_dt(value: &str, date: &str) -> Option<Time> {
     })
 }
 
+/// Auto sign-in window around class time.
+fn classroom_signin_window(begin: Time, end: Time) -> Option<(Time, Time)> {
+    let start = begin - Duration::minutes(CLASSROOM_SIGNIN_BEFORE);
+    let finish = (begin + Duration::minutes(CLASSROOM_SIGNIN_AFTER)).min(end);
+    (start < finish).then_some((start, finish))
+}
+
 pub async fn sync_classroom(app: &App) -> Result<Vec<classroom::Course>> {
     let date = now_sh().format("%Y%m%d").to_string();
-    let courses = classroom::today_courses(app, app.net(), &date).await?;
+    let mut courses = classroom::today_courses(app, app.net(), &date).await?;
     let mut c = app.db.conn();
     let tx = c.transaction()?;
     let mut refresh = CourseRefresh::new(&tx, "classroom")?;
+    let auto_sign = flag(&get_module(&tx, "classroom"), "auto_sign");
+    for course in courses.iter_mut().filter(|c| !c.signed()) {
+        let begin = parse_classroom_dt(&course.class_begin_time, &date);
+        let end = parse_classroom_dt(&course.class_end_time, &date);
+        let (Some(begin), Some(end)) = (begin, end) else { continue };
+        if now() >= end {
+            continue;
+        }
+        let key = format!("classroom:signin:{}:{date}", course.course_sched_id);
+        let window = classroom_signin_window(begin, end);
+        if let Some((_, window_end)) = window
+            && refresh.window_completed(&key, window_end)?
+        {
+            course.sign_status = 1;
+            continue;
+        }
+        refresh.remind(
+            "signin_reminder",
+            format!("classroom:reminder:{}:{date}", course.course_sched_id),
+            format!("课堂签到提醒: {}", course.course_name),
+            format!("上课时间 {} ~ {}", fmt_sh(begin, "%H:%M"), fmt_sh(end, "%H:%M")),
+            begin,
+            end,
+        )?;
+        if auto_sign
+            && let Some((window_start, window_end)) = window
+            && now() < window_end
+        {
+            let params = json!({
+                "course_sched_id": course.course_sched_id,
+                "course_name": course.course_name,
+                "date": date,
+            });
+            refresh.plan_window(
+                format!("课堂自动签到: {}", course.course_name),
+                TaskType::ClassroomAutoSign,
+                key,
+                params,
+                window_start,
+                window_end,
+            )?;
+        }
+    }
     db::put(
         &tx,
         "classroom_courses",
         &ClassroomCache { date: date.clone(), courses: courses.clone(), synced_at: Some(now()) },
     )?;
-    for course in courses.iter().filter(|c| !c.signed()) {
-        let begin = parse_classroom_dt(&course.class_begin_time, &date);
-        let end = parse_classroom_dt(&course.class_end_time, &date);
-        let (Some(begin), Some(end)) = (begin, end) else { continue };
-        if now() < end {
-            refresh.remind(
-                "signin_reminder",
-                format!("classroom:reminder:{}:{date}", course.course_sched_id),
-                format!("课堂签到提醒: {}", course.course_name),
-                format!("上课时间 {} ~ {}", fmt_sh(begin, "%H:%M"), fmt_sh(end, "%H:%M")),
-                begin,
-                end,
-            )?;
-        }
-    }
     refresh.finish()?;
     set_health(&tx, "classroom", None)?;
     tx.commit()?;
     Ok(courses)
 }
 
+/// Mark a course signed in the classroom cache and expire its pending reminder.
+pub fn mark_classroom_signed(app: &App, course_sched_id: &str, date: &str) -> rusqlite::Result<()> {
+    let c = app.db.conn();
+    let mut cache: ClassroomCache = db::get(&c, "classroom_courses").unwrap_or_default();
+    if cache.date == date
+        && let Some(course) = cache.courses.iter_mut().find(|x| x.course_sched_id == course_sched_id)
+    {
+        course.sign_status = 1;
+        db::put(&c, "classroom_courses", &cache)?;
+    }
+    notify::expire(&c, "key = ?", [format!("classroom:reminder:{course_sched_id}:{date}")])
+}
+
 pub async fn sync_td(app: &App) -> Result<td::Overview> {
     let student_id = app.account().student_id;
     if student_id.is_empty() {
-        return Err(BuaaError::Other("请先配置校园账号".into()));
+        return Err(BuaaError::Other("校园账号尚未配置".into()));
     }
     let overview = td::overview(app, app.net()).await?;
     let c = app.db.conn();
     if db::get::<buaa::Account>(&c, "account").unwrap_or_default().student_id != student_id {
-        return Err(BuaaError::Other("校园账号已变更，请重新刷新体能锻炼状态".into()));
+        return Err(BuaaError::Other("校园账号已变更，体能锻炼状态需刷新".into()));
     }
     db::put(
         &c,
@@ -353,11 +457,11 @@ pub async fn sync_ygdk(app: &App) -> Result<ygdk::Overview> {
     let state = get_module(&tx, "ygdk");
     let reminder_time = state.config.get("reminder_time").and_then(Value::as_str).unwrap_or("18:00");
     let local = now_sh();
-    // Remind only while both the term and the week are below their platform targets.
+    // Remind only while both cumulative and current progress are below their platform targets.
     let behind = |count: Option<i64>, target: Option<i64>| count.is_some_and(|n| 0 <= n && n < target.unwrap_or(0));
     let due = behind(overview.term_count, overview.term_target) && behind(overview.week_count, overview.week_target);
     if local.format("%H:%M").to_string().as_str() >= reminder_time && due {
-        let tomorrow = local.date_naive().succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let tomorrow = local.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0));
         let show = |v: Option<i64>| v.map_or("None".into(), |n| n.to_string());
         let mut notice = Notice::new(
             "exercise_reminder",
@@ -365,14 +469,14 @@ pub async fn sync_ygdk(app: &App) -> Result<ygdk::Overview> {
             "ygdk",
             "阳光打卡提醒",
             format!(
-                "本学期 {}/{} 次，本周 {}/{} 次，记得打卡。",
+                "本学期 {}/{}，当前 {}/{}，记得打卡。",
                 show(overview.term_count),
                 show(overview.term_target),
                 show(overview.week_count),
                 show(overview.week_target)
             ),
         );
-        notice.expires_at = tz().from_local_datetime(&tomorrow).single().map(|t| t.to_utc());
+        notice.expires_at = tomorrow.and_then(|dt| tz().from_local_datetime(&dt).single()).map(|t| t.to_utc());
         notify::publish(&tx, &notice)?;
     } else {
         notify::expire(&tx, "module = 'ygdk' AND event_type = 'exercise_reminder'", [])?;
@@ -432,16 +536,59 @@ fn remind_signup(refresh: &mut CourseRefresh, c: &boya::Course, user_campus: &st
     )
 }
 
+pub fn boya_sign_key(course_id: i64, sign_type: i64) -> String {
+    let prefix = if sign_type == 1 { "sign" } else { "signout" };
+    format!("boya:{prefix}:{course_id}")
+}
+
+pub fn boya_reservation_key(course_id: i64) -> String {
+    format!("boya:reserve:{course_id}")
+}
+
+pub fn boya_schedule_states(c: &Connection) -> rusqlite::Result<(HashSet<String>, HashMap<String, String>)> {
+    let completed: HashSet<String> = c
+        .prepare(
+            "SELECT key FROM schedules WHERE module = 'boya' AND status = 'completed' AND last_result_status = 'succeeded'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let reservations: HashMap<String, String> = c
+        .prepare("SELECT key, status FROM schedules WHERE task_type = ?")?
+        .query_map([TaskType::BoyaSelect.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((completed, reservations))
+}
+
+pub fn upsert_boya_reservation(
+    c: &Connection,
+    course_id: i64,
+    course_name: &str,
+    start: Time,
+    end: Time,
+) -> rusqlite::Result<String> {
+    let params = json!({"course_id": course_id, "course_name": course_name});
+    let name = format!("博雅预约报名: {course_name}");
+    let trigger = Trigger::window(start, end, BOYA_SELECT_POLL_SECS);
+    let task = TaskType::BoyaSelect;
+    let (_, status) =
+        upsert_schedule(c, &boya_reservation_key(course_id), &name, task.as_str(), task.module(), &params, &trigger)?;
+    Ok(status)
+}
+
+pub fn cancel_boya_reservation(c: &Connection, course_id: i64) -> rusqlite::Result<()> {
+    cancel_schedule_by_key(c, &boya_reservation_key(course_id))
+}
+
 fn sync_sign_windows(refresh: &mut CourseRefresh, c: &boya::Course, auto_sign: bool) -> rusqlite::Result<()> {
-    // (action, label, sign type, schedule key prefix, attendance codes meaning "not done yet",
+    // (action, label, sign type, attendance codes meaning "not done yet",
     //  course time bounds used when the course has no sign window)
     let actions = [
-        ("signin", "签到", 1, "sign", &[None, Some(0)][..], (&c.course_start, &c.course_end)),
-        ("signout", "签退", 2, "signout", &[None, Some(0), Some(5), Some(6)][..], (&c.course_end, &None)),
+        ("signin", "签到", 1, &[None, Some(0)][..], (&c.course_start, &c.course_end)),
+        ("signout", "签退", 2, &[None, Some(0), Some(5), Some(6)][..], (&c.course_end, &None)),
     ];
-    for (action, label, sign_type, prefix, pending, (course_time, course_time_end)) in actions {
+    for (action, label, sign_type, pending, (course_time, course_time_end)) in actions {
         let (start, end) = boya::sign_window(&c.sign_config, sign_type);
-        let key = format!("boya:{prefix}:{}", c.course_id);
+        let key = boya_sign_key(c.course_id, sign_type);
         if !pending.contains(&c.checkin) || end.map(|e| refresh.window_completed(&key, e)).transpose()? == Some(true) {
             continue;
         }
@@ -537,5 +684,32 @@ mod tests {
         assert!(validate_config("boya", &empty, json!({"bogus": 1}).as_object().unwrap()).is_err());
         let boya = validate_config("boya", &empty, json!({"auto_sign": false}).as_object().unwrap()).unwrap();
         assert_eq!(boya["filter_by_campus"], true);
+        let classroom = validate_config("classroom", &empty, json!({"auto_sign": false}).as_object().unwrap()).unwrap();
+        assert_eq!(classroom["auto_sign"], false);
+        assert!(validate_config("classroom", &empty, json!({"auto_sign": "no"}).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn classroom_signin_window_bounds() {
+        let begin = parse_sh("2026-12-18 10:00:00", &["%Y-%m-%d %H:%M:%S"]).unwrap();
+        let end = parse_sh("2026-12-18 11:40:00", &["%Y-%m-%d %H:%M:%S"]).unwrap();
+        assert_eq!(
+            classroom_signin_window(begin, end),
+            Some((
+                parse_sh("2026-12-18 09:58:00", &["%Y-%m-%d %H:%M:%S"]).unwrap(),
+                parse_sh("2026-12-18 10:30:00", &["%Y-%m-%d %H:%M:%S"]).unwrap()
+            ))
+        );
+        let short_end = parse_sh("2026-12-18 10:15:00", &["%Y-%m-%d %H:%M:%S"]).unwrap();
+        assert_eq!(
+            classroom_signin_window(begin, short_end),
+            Some((parse_sh("2026-12-18 09:58:00", &["%Y-%m-%d %H:%M:%S"]).unwrap(), short_end))
+        );
+    }
+
+    #[test]
+    fn task_types_roundtrip() {
+        assert_eq!(TaskType::parse("classroom.auto_signin"), Some(TaskType::ClassroomAutoSign));
+        assert_eq!(TaskType::ClassroomAutoSign.module(), "classroom");
     }
 }

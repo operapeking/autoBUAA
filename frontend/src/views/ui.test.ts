@@ -139,6 +139,15 @@ describe('轮询与并发', () => {
 });
 
 describe('课堂签到', () => {
+  it('可开关自动签到', async () => {
+    const { element } = render(CampusView);
+    await flush();
+    expect(element.textContent).toContain('自动签到');
+    element.querySelector<HTMLButtonElement>('#classroom-auto-sign')!.click();
+    await flush();
+    expect(api.modules.update).toHaveBeenCalledWith('classroom', { auto_sign: false });
+  });
+
   it('免授权签到直接提交，不请求授权二维码', async () => {
     vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
     const { element } = render(CampusView);
@@ -174,7 +183,7 @@ describe('课堂签到', () => {
     const { element } = render(CampusView);
     await flush();
     await click(element, '扫码签到');
-    await click(element, '改用授权自动签到');
+    await click(element, '授权自动签到');
     vi.mocked(api.classroom.scanAuthPoll).mockResolvedValue({ status: 'QRCODE_SCAN_SUCC', auth_code: 'code-1' });
     await vi.advanceTimersByTimeAsync(2000);
     await flush();
@@ -182,23 +191,23 @@ describe('课堂签到', () => {
     expect(element.textContent).toContain('课堂签到成功');
   });
 
-  it('慢速授权响应期间只保持一次轮询，收起后忽略返回结果', async () => {
+  it('慢速授权响应期间不重复轮询，关闭后忽略返回结果', async () => {
     vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
     let resolve!: (result: { status: string; auth_code: string }) => void;
     vi.mocked(api.classroom.scanAuthPoll).mockImplementation(() => new Promise((done) => (resolve = done)));
     const { element } = render(CampusView);
     await flush();
     await click(element, '扫码签到');
-    await click(element, '改用授权自动签到');
+    await click(element, '授权自动签到');
     await vi.advanceTimersByTimeAsync(6000);
     expect(api.classroom.scanAuthPoll).toHaveBeenCalledOnce();
-    await click(element, '收起二维码');
+    await click(element, '关闭二维码');
     resolve({ status: 'QRCODE_SCAN_SUCC', auth_code: 'expired' });
     await flush();
     expect(api.classroom.scanSign).not.toHaveBeenCalled();
   });
 
-  it('授权轮询被移动浏览器中断后沿用原二维码恢复签到', async () => {
+  it('授权轮询被移动浏览器中断后沿用已有二维码恢复签到', async () => {
     vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
     vi.mocked(api.classroom.scanAuthPoll)
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
@@ -206,7 +215,7 @@ describe('课堂签到', () => {
     const { element } = render(CampusView);
     await flush();
     await click(element, '扫码签到');
-    await click(element, '改用授权自动签到');
+    await click(element, '授权自动签到');
     await vi.advanceTimersByTimeAsync(2000);
     await flush();
     expect(element.textContent).not.toContain('Failed to fetch');
@@ -226,7 +235,7 @@ describe('课堂签到', () => {
     const { element } = render(CampusView);
     await flush();
     await click(element, '扫码签到');
-    await click(element, '改用授权自动签到');
+    await click(element, '授权自动签到');
     await vi.advanceTimersByTimeAsync(2000);
     await flush();
     expect(api.classroom.scanSign).toHaveBeenCalledTimes(1);
@@ -246,7 +255,7 @@ describe('课堂签到', () => {
       const { element } = render(CampusView);
       await flush();
       await click(element, '扫码签到');
-      await click(element, '改用授权自动签到');
+      await click(element, '授权自动签到');
       await vi.advanceTimersByTimeAsync(2000);
       await flush();
       const calls = vi.mocked(api.classroom.scanAuthPoll).mock.calls.length;

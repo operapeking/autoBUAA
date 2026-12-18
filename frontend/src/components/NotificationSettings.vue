@@ -38,31 +38,31 @@ async function save(event: SubmitEvent) {
   if (!id) return;
   const test = event.submitter?.id === 'test-bark';
   const key = form.device_key.trim();
-  if (form.enabled && !hasKey.value && !key) throw new Error('请输入设备密钥');
-  await api.notifications.updateChannel(id, { ...form, device_key: key || undefined, name: 'Bark' });
+  if (form.enabled && !hasKey.value && !key) throw new Error('设备密钥未配置');
+  await api.notifications.updateChannel(id, { ...form, device_key: key || undefined });
   if (key) hasKey.value = true;
   form.device_key = '';
   if (test) {
     const result = await api.notifications.test(id);
-    if (!result.ok) throw new Error(result.message || '推送失败，请查看通知记录');
+    if (!result.ok) throw new Error(result.message || '推送失败');
   }
   toast.success(test ? '测试通知已发送' : '通知设置已保存');
 }
-async function update(rule: NotificationRule, enabled: boolean, advance_minutes = rule.advance_minutes) {
-  await api.notifications.updateRule(rule.id, { enabled, advance_minutes });
-  Object.assign(rule, { enabled, advance_minutes });
+async function update(rule: NotificationRule, enabled: boolean, advance = rule.advance) {
+  await api.notifications.updateRule(rule.id, { enabled, advance });
+  Object.assign(rule, { enabled, advance });
 }
-async function changeMinutes(rule: NotificationRule, event: Event) {
+async function changeAdvance(rule: NotificationRule, event: Event) {
   const input = event.target as HTMLInputElement;
   if (input.reportValidity()) await act(() => update(rule, rule.enabled, input.valueAsNumber));
-  input.value = String(rule.advance_minutes);
+  input.value = String(rule.advance);
 }
 </script>
 <template>
   <Card>
     <CardHeader><CardTitle>Bark 通知</CardTitle></CardHeader>
     <CardContent class="space-y-5">
-      <Button v-if="!channelId && !busy" variant="outline" @click="act(load)">重新获取通知设置</Button>
+      <Button v-if="!channelId && !busy" variant="outline" @click="act(load)">刷新通知设置</Button>
       <form v-if="channelId" class="space-y-5" @submit.prevent="act(() => save($event))">
         <div class="flex items-center justify-between gap-3">
           <Label for="bark-enabled">启用推送</Label>
@@ -82,7 +82,6 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
               autocomplete="off"
               :disabled="busy"
               :required="form.enabled && !hasKey"
-              :placeholder="hasKey ? '留空保留已保存密钥' : ''"
             />
           </div>
         </div>
@@ -105,19 +104,18 @@ async function changeMinutes(rule: NotificationRule, event: Event) {
             v-if="timedRules.includes(rule.event_type)"
             class="col-span-2 row-start-2 flex items-center gap-2 text-muted-foreground sm:col-span-1 sm:col-start-2 sm:row-start-1"
           >
-            提前
+            提前提醒
             <Input
               type="number"
               class="w-20"
               required
               min="0"
               max="180"
-              :model-value="String(rule.advance_minutes)"
-              :aria-label="`${rule.description}提前分钟`"
+              :model-value="String(rule.advance)"
+              :aria-label="`${rule.description}提前`"
               :disabled="busy || !rule.enabled"
-              @change="changeMinutes(rule, $event)"
+              @change="changeAdvance(rule, $event)"
             />
-            分钟
           </label>
           <Switch
             :id="`rule-${rule.id}`"

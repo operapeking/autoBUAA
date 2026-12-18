@@ -1,4 +1,4 @@
-//! JSON API consumed by the WebUI under /api/v1.
+//! API consumed by the WebUI under /api/v1.
 
 mod account;
 mod auth;
@@ -103,7 +103,7 @@ impl ListQuery {
 }
 
 async fn health(State(app): State<AppRef>) -> Json<Value> {
-    let heartbeat = *app.heartbeat.lock().unwrap();
+    let heartbeat = app.heartbeat();
     let net = app.net();
     let c = app.db.conn();
     let modules: Map<String, Value> = MODULES

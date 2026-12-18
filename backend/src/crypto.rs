@@ -32,7 +32,7 @@ impl Cipher {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self(Aes256Gcm::new_from_slice(&key).expect("32-byte key")))
+        Ok(Self(Aes256Gcm::new_from_slice(&key).expect("invalid key length")))
     }
 
     pub fn encrypt(&self, plaintext: &str) -> String {

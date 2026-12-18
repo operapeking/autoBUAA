@@ -17,7 +17,8 @@ const LOGIN_URL: &str = "https://ygdk.buaa.edu.cn/api/Front/Clockin/User/campusA
 const FRONT_BASE: &str = "https://ygdk.buaa.edu.cn";
 
 static META_REFRESH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'>\s]+)"#).unwrap()
+    Regex::new(r#"(?i)<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'>\s]+)"#)
+        .expect("static meta refresh regex")
 });
 
 #[derive(Serialize, Deserialize)]
@@ -67,7 +68,7 @@ async fn oauth_code(http: &Http, net: Net) -> Result<String> {
     let mut last_status = None;
     for _ in 0..10 {
         let resp = match http.get(&current).await {
-            Err(BuaaError::Timeout(e)) => return err(format!("阳光打卡 OAuth 请求超时: {e}")),
+            Err(BuaaError::Timeout(e)) => return err(format!("阳光打卡授权请求超时: {e}")),
             other => other?,
         };
         last_status = Some(resp.status);
@@ -75,14 +76,14 @@ async fn oauth_code(http: &Http, net: Net) -> Result<String> {
             return Ok(code);
         }
         if is_vpn_gateway_url(&resp.url) {
-            return Err(BuaaError::SessionExpired("WebVPN 会话已过期".into()));
+            return Err(BuaaError::SessionExpired("校外访问会话已过期".into()));
         }
         if resp.status >= 400 {
-            return err(format!("阳光打卡 OAuth 跳转失败 (HTTP {})", resp.status));
+            return err(format!("阳光打卡授权跳转失败 (状态 {})", resp.status));
         }
         let body = resp.text();
         if looks_like_login_page(&body) {
-            return Err(BuaaError::SessionExpired("SSO 会话已过期".into()));
+            return Err(BuaaError::SessionExpired("统一认证会话已过期".into()));
         }
         let location = resp.location.clone().or_else(|| META_REFRESH.captures(&body).map(|m| m[1].trim().to_owned()));
         let Some(location) = location else { break };
@@ -91,12 +92,12 @@ async fn oauth_code(http: &Http, net: Net) -> Result<String> {
             return Ok(code);
         }
         if is_vpn_gateway_url(&next) {
-            return Err(BuaaError::SessionExpired("WebVPN 会话已过期".into()));
+            return Err(BuaaError::SessionExpired("校外访问会话已过期".into()));
         }
         current = route_url(&from_webvpn_url(&next), net);
     }
-    let detail = last_status.map(|s| format!(" (HTTP {s})")).unwrap_or_default();
-    Err(BuaaError::SessionExpired(format!("阳光打卡 OAuth 跳转未获取到 code{detail}")))
+    let detail = last_status.map(|s| format!(" (状态 {s})")).unwrap_or_default();
+    Err(BuaaError::SessionExpired(format!("阳光打卡授权跳转未获取到 code{detail}")))
 }
 
 async fn credential(app: &App, net: Net, force: bool) -> Result<(i64, String)> {
@@ -113,10 +114,10 @@ async fn credential(app: &App, net: Net, force: bool) -> Result<(i64, String)> {
     let code = oauth_code(&http, net).await?;
     let resp = http.get_query(&route_url(LOGIN_URL, net), &[("code", &code)]).await?;
     if resp.status != 200 || is_auth_wall(&resp) {
-        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) || is_auth_wall(&resp) {
+        if resp.is_redirect_status() || is_auth_wall(&resp) {
             return Err(BuaaError::SessionExpired("阳光打卡登录重定向或会话过期".into()));
         }
-        return err(format!("阳光打卡登录失败 (HTTP {})", resp.status));
+        return err(format!("阳光打卡登录失败 (状态 {})", resp.status));
     }
     let payload = resp.json().ok_or_else(|| BuaaError::Other("阳光打卡登录响应无法解析".into()))?;
     let result = envelope(&payload)?;
@@ -153,7 +154,7 @@ async fn post_form(app: &App, net: Net, path: &str, params: &[(&str, String)], w
             .post(route_url(&format!("{FRONT_BASE}{path}"), net))
             .form(&form)
             .header("X-Requested-With", "XMLHttpRequest");
-        let resp = match http.send(request).await {
+        let resp = match http.send_post(request).await {
             Err(BuaaError::Timeout(e)) => return err(format!("阳光打卡请求超时: {e}")),
             other => other?,
         };

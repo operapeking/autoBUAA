@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import QRCode from 'qrcode';
-import { api } from '@/api/client';
+import { api, type ClassroomSignResult } from '@/api/client';
 import { Button } from '@/components/ui/button';
 
 const props = defineProps<{ courseId: string }>();
@@ -72,14 +72,14 @@ watch(
       if (stopped) return;
       key = payload.key;
       image.value = 'data:image/png;base64,' + payload.qr_png;
-      status.value = '请使用“智慧北航”App 扫码并确认授权';
+      status.value = '等待扫码授权';
     }
 
-    async function submitSign(code: string) {
+    async function submitSign(run: () => Promise<ClassroomSignResult>, initialStatus?: string) {
       submitting.value = true;
-      status.value = '授权成功，正在签到…';
+      if (initialStatus) status.value = initialStatus;
       try {
-        const sign = await api.classroom.scanSign(id, code);
+        const sign = await run();
         if (stopped) return;
         if (!sign.ok) throw new Error(sign.message || '签到失败');
         status.value = sign.message || (sign.already_signed ? '该课程已签到' : '签到成功');
@@ -98,18 +98,7 @@ watch(
         if (auto) {
           if (!autoTried) {
             autoTried = true;
-            submitting.value = true;
-            try {
-              const sign = await api.classroom.autoSign(id);
-              if (stopped) return;
-              if (!sign.ok) throw new Error(sign.message || '签到失败');
-              status.value = sign.message || (sign.already_signed ? '该课程已签到' : '签到成功');
-              finished = true;
-              closeTimer = setTimeout(() => emit('close'), 5000);
-              emit('signed');
-            } finally {
-              submitting.value = false;
-            }
+            await submitSign(() => api.classroom.autoSign(id));
           }
         } else if (!authorize) {
           const payload = await api.classroom.signinQr(id);
@@ -122,17 +111,17 @@ watch(
         } else if (!key) {
           await startAuth();
         } else if (authCode) {
-          await submitSign(authCode);
+          await submitSign(() => api.classroom.scanSign(id, authCode), '正在签到…');
         } else {
           const result = await api.classroom.scanAuthPoll(key, lastStatus);
           if (stopped) return;
           lastStatus = result.status;
           if (lastStatus === 'QRCODE_SCAN_SUCC' && result.auth_code) {
             authCode = result.auth_code;
-            await submitSign(authCode);
+            await submitSign(() => api.classroom.scanSign(id, authCode), '正在签到…');
           } else {
-            if (lastStatus === 'QRCODE_SCAN_NEVER') status.value = '请使用“智慧北航”App 扫码并确认授权';
-            if (lastStatus === 'QRCODE_SCAN_ING') status.value = '已扫码，请在“智慧北航”App 中确认授权';
+            if (lastStatus === 'QRCODE_SCAN_NEVER') status.value = '等待扫码授权';
+            if (lastStatus === 'QRCODE_SCAN_ING') status.value = '已扫码，等待确认';
             if (lastStatus === 'QRCODE_SCAN_FAIL' || lastStatus === 'QRCODE_SCAN_ERR') {
               if (++restarts > 3) throw new Error('二维码已失效');
               await startAuth();
@@ -144,21 +133,12 @@ watch(
         if (stopped) return;
         if (!auto && isNetworkFailure(err)) {
           error.value = '';
-          if (authorize) {
-            status.value = key ? '网络连接中断，恢复后自动继续签到…' : '网络连接中断，正在重新获取授权二维码…';
-          } else {
-            status.value = '网络连接中断，恢复后自动刷新二维码…';
-          }
+          status.value = '网络连接中断';
           schedule();
         } else {
           failed = true;
           image.value = status.value = '';
-          error.value =
-            auto && isNetworkFailure(err)
-              ? '网络连接中断，请重试'
-              : err instanceof Error
-                ? err.message
-                : '获取签到状态失败';
+          error.value = isNetworkFailure(err) ? '网络连接中断' : err instanceof Error ? err.message : '获取签到状态失败';
         }
       } finally {
         running = false;
@@ -178,19 +158,19 @@ watch(
     <img
       v-else-if="image"
       :src="image"
-      :alt="auth ? '企业微信授权二维码' : '课堂签到二维码'"
+      :alt="auth ? '授权二维码' : '课堂签到二维码'"
       class="mx-auto size-48 max-w-full object-contain rounded-lg border-8 border-white bg-white"
     />
     <p v-else class="py-12">{{ noAuth ? status || '正在免授权签到…' : '正在生成二维码…' }}</p>
     <p v-if="!error && !noAuth" class="mt-3" role="status">
-      {{ auth ? status : status || '请使用“智慧北航”App 扫码，二维码每 2 秒更新，2 分钟后收起' }}
+      {{ status || '等待扫码' }}
     </p>
     <div class="flex flex-wrap justify-center gap-x-2">
       <Button variant="link" :disabled="submitting" @click="toggleNoAuth">
-        {{ noAuth ? '改用课程签到码手动扫码' : '免授权签到' }}
+        {{ noAuth ? '课程签到码' : '免授权签到' }}
       </Button>
       <Button v-if="!noAuth" variant="link" :disabled="submitting" @click="auth = !auth">
-        {{ auth ? '改用课程签到码手动扫码' : '改用授权自动签到' }}
+        {{ auth ? '课程签到码' : '授权自动签到' }}
       </Button>
     </div>
   </div>

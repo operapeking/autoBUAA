@@ -5,7 +5,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { reactive, ref } from 'vue';
 import { toast } from 'vue-sonner';
 import { api, type CampusOption, type NetworkMode } from '@/api/client';
-import { networkNames } from '@/lib/format';
+import { authNames, networkNames } from '@/lib/format';
 import { useAction } from '@/composables/useAction';
 import { useLive } from '@/composables/useLive';
 import { Button } from '@/components/ui/button';
@@ -58,16 +58,8 @@ async function saveAndLogin() {
   form.password = '';
   const result = await api.account.login();
   if (result.ok) toast.success('校园账号已连接');
-  else toast.warning(result.message || '请输入验证码');
+  else toast.warning(result.message || '需要验证码');
 }
-const authNames: Record<string, string> = {
-  authenticated: '已连接',
-  configured: '已配置',
-  unconfigured: '等待配置',
-  captcha_required: '需要验证码',
-  failed: '登录失败',
-  expired: '登录已过期',
-};
 </script>
 <template>
   <div class="grid gap-4 md:gap-6">
@@ -97,7 +89,6 @@ const authNames: Record<string, string> = {
                 type="password"
                 autocomplete="current-password"
                 :required="!account?.has_password"
-                :placeholder="account?.has_password ? '留空保留已保存密码' : ''"
               />
             </div>
             <div class="grid gap-2 [&>[data-slot=native-select-wrapper]]:w-full">
@@ -158,7 +149,7 @@ const authNames: Record<string, string> = {
             autocomplete="new-password"
             minlength="6"
             required
-            placeholder="新密码（至少 6 位）"
+            placeholder="新密码"
             class="sm:w-52"
           />
           <Button variant="outline" type="submit" :disabled="admin.busy.value">修改密码</Button>

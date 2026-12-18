@@ -20,10 +20,10 @@ const confirmPassword = ref('');
 const { busy, act } = useAction();
 
 async function submit() {
-  if (!password.value) throw new Error('请输入管理员密码');
+  if (!password.value) throw new Error('管理员密码不能为空');
   if (!props.initialized) {
-    if (password.value.length < 6) throw new Error('管理员密码至少 6 位');
-    if (password.value !== confirmPassword.value) throw new Error('两次输入的密码不一致');
+    if (password.value.length < 6) throw new Error('管理员密码过短');
+    if (password.value !== confirmPassword.value) throw new Error('确认密码不一致');
   }
   await (props.initialized ? api.auth.login(password.value) : api.auth.setup(password.value));
   emit('authenticated');
@@ -35,7 +35,7 @@ async function submit() {
     <Card class="w-full max-w-sm">
       <CardHeader>
         <CardTitle class="text-xl">autoBUAA</CardTitle>
-        <CardDescription>{{ initialized ? '登录校园事务助手' : '设置管理员密码（至少 6 位）' }}</CardDescription>
+        <CardDescription>{{ initialized ? '登录校园事务助手' : '设置管理员密码' }}</CardDescription>
       </CardHeader>
       <CardContent>
         <form class="grid gap-4" @submit.prevent="act(submit)">
@@ -46,7 +46,7 @@ async function submit() {
               v-model="password"
               type="password"
               :autocomplete="initialized ? 'current-password' : 'new-password'"
-              placeholder="请输入密码"
+              placeholder="管理员密码"
             />
           </div>
           <div v-if="!initialized" class="grid gap-2">
@@ -56,7 +56,7 @@ async function submit() {
               v-model="confirmPassword"
               type="password"
               autocomplete="new-password"
-              placeholder="再次输入密码"
+              placeholder="确认密码"
             />
           </div>
           <Button class="w-full" type="submit" :disabled="busy">

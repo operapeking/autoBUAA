@@ -1,4 +1,4 @@
-//! Campus account, SSO login and network mode routes.
+//! Campus account, login and network mode routes.
 
 use axum::extract::State;
 use axum::http::{StatusCode, header};

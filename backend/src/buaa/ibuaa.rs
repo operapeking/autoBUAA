@@ -1,8 +1,8 @@
-//! i北航 (WeCom private deployment) native login and CAS bridge, ported from UBAA.
+//! i北航 native login and session bridge.
 //!
-//! Speaks the i北航 Windows client protocol against qywx.buaa.edu.cn to obtain an `mc-wx` OAuth code,
-//! which CAS accepts without the password form (and therefore without its captcha). Failures are
-//! non-fatal: callers fall back to the plain SSO login.
+//! Speaks the i北航 Windows client protocol against qywx.buaa.edu.cn to obtain an `mc-wx` authorization code,
+//! which the unified login accepts without the password form (and therefore without its captcha). Failures are
+//! non-fatal: callers fall back to the plain login.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::webvpn::{from_webvpn_url, route_url};
-use super::{BuaaError, Http, Net, Resp, Result, clear_state, http, load_state, save_state, state_str};
+use super::{
+    BuaaError, Http, Net, Resp, Result, account_credentials, clear_state, http, load_state, save_state, state_str,
+};
 use crate::App;
 
 const ORIGIN: &str = "https://qywx.buaa.edu.cn";
@@ -67,7 +69,7 @@ fn invalid<T>(what: &'static str) -> NResult<T> {
     Err(NativeError::Invalid(what))
 }
 
-// In-memory native session cache (per process; the TGT itself is persisted in the kv store).
+// In-memory native session cache (per process; the ticket itself is persisted in the kv store).
 
 #[derive(Default)]
 pub struct Cache(Mutex<Option<(String, Arc<Session>)>>);
@@ -409,7 +411,7 @@ struct Config {
     public_key: PublicKey,
 }
 
-fn unix_seconds() -> u64 {
+fn unix_time() -> u64 {
     crate::util::now().timestamp().max(0) as u64
 }
 
@@ -515,7 +517,7 @@ async fn login_with_password(native: &Http, config: &Config, username: &str, pas
     append_blob(&mut plain, 3, password.as_bytes());
     append_blob(&mut plain, 4, &response_key);
     plain.extend(blob(6, device.cli_info()));
-    plain.extend(uint(7, unix_seconds()));
+    plain.extend(uint(7, unix_time()));
     let body = blob(1, rsa_encrypt_chunked(&config.public_key, &plain)?);
     let encrypted = unkey(native, &device, 5006, "ad_domain_login_task", &body).await?;
     let clear = aes_decrypt(&response_key, &encrypted)?;
@@ -542,7 +544,7 @@ async fn exchange(native: &Http, config: &Config, ticket: Arc<Ticket>) -> NResul
 
 async fn get_st(native: &Http, ticket: &Ticket) -> NResult<Vec<u8>> {
     let device = &ticket.device;
-    let plain = [blob(1, device.cli_info()), blob(2, blob(1, "wework")), uint(3, unix_seconds())].concat();
+    let plain = [blob(1, device.cli_info()), blob(2, blob(1, "wework")), uint(3, unix_time())].concat();
     let mut body = uint(1, device.user_id);
     body.extend(blob(2, aes_encrypt(&ticket.key, &plain)?));
     append_blob(&mut body, 3, &ticket.tgt);
@@ -673,17 +675,20 @@ fn load_ticket(app: &App, account: &str) -> Option<Ticket> {
     Ticket::new(device, &tgt, &key).ok()
 }
 
-/// Drop the stored native ticket after the plain SSO login rejected the account's credentials.
+/// Drop the stored native ticket after the plain login rejected the account's credentials.
 pub fn discard(app: &App, account: &str) {
     let account = account.trim().to_ascii_uppercase();
     app.ibuaa.clear_if(&account);
     let state = load_state(app, TICKET_KEY);
-    if state.is_object() && state_str(&state, "account").eq_ignore_ascii_case(&account) {
-        let _ = clear_state(app, TICKET_KEY);
+    if state.is_object()
+        && state_str(&state, "account").eq_ignore_ascii_case(&account)
+        && let Err(e) = clear_state(app, TICKET_KEY)
+    {
+        tracing::warn!("清理 i北航票据失败: {e}");
     }
 }
 
-// CAS bridge.
+// Login bridge.
 
 #[derive(Debug)]
 enum BridgeError {
@@ -694,7 +699,7 @@ enum BridgeError {
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AuthorizeRejected(code) => write!(f, "i北航 OAuth 授权被拒 ({code})"),
+            Self::AuthorizeRejected(code) => write!(f, "i北航授权被拒 ({code})"),
             Self::Failed(message) => f.write_str(message),
         }
     }
@@ -702,10 +707,6 @@ impl std::fmt::Display for BridgeError {
 
 fn failed<T>(message: &str) -> std::result::Result<T, BridgeError> {
     Err(BridgeError::Failed(message.to_owned()))
-}
-
-fn is_redirect(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 fn is_https_host(url: &Url, host: &str) -> bool {
@@ -760,7 +761,7 @@ async fn bridge_get(
     if let Some(referer) = referer {
         req = req.header(reqwest::header::REFERER, referer);
     }
-    let resp = http.send(req).await.map_err(|e| BridgeError::Failed(format!("i北航桥接请求失败: {e}")))?;
+    let resp = http.send_get(req).await.map_err(|e| BridgeError::Failed(format!("i北航桥接请求失败: {e}")))?;
     if resp.url != routed {
         return failed("i北航桥接跳转无效");
     }
@@ -787,13 +788,7 @@ fn xml_redirect(resp: &Resp) -> std::result::Result<String, BridgeError> {
     Ok(value)
 }
 
-async fn bridge(
-    app: &App,
-    native: &Http,
-    http: &Http,
-    net: Net,
-    session: &Session,
-) -> std::result::Result<Option<String>, BridgeError> {
+async fn bridge(native: &Http, http: &Http, net: Net, session: &Session) -> std::result::Result<(), BridgeError> {
     let login = bridge_get(http, net, SSO_LOGIN_URL, false, None).await?;
     if login.status != 200 {
         return failed("i北航桥接登录页无效");
@@ -810,16 +805,16 @@ async fn bridge(
             let callback = match authorize(native, session, &current).await {
                 Ok(callback) => callback,
                 Err(NativeError::Rejected(code)) => return Err(BridgeError::AuthorizeRejected(code)),
-                Err(e) => return failed(&format!("i北航 OAuth 授权失败: {e}")),
+                Err(e) => return failed(&format!("i北航授权失败: {e}")),
             };
             if !is_https_host(&callback, APP_HOST) {
-                return failed("i北航 OAuth 回调地址无效");
+                return failed("i北航授权回调地址无效");
             }
             current = callback;
             authorized = true;
         }
         let resp = bridge_get(http, net, current.as_str(), false, None).await?;
-        if is_redirect(resp.status) {
+        if resp.is_redirect_status() {
             let location = resp
                 .location
                 .as_deref()
@@ -828,9 +823,7 @@ async fn bridge(
             let target = redirect_target(&resp.url, location)?;
             if target.host_str() == Some(UC_HOST) {
                 if authorized && current.host_str() == Some(SSO_HOST) && current.path() == "/login" {
-                    return super::sso::finish_login(app, http, net)
-                        .await
-                        .map_err(|e| BridgeError::Failed(format!("i北航桥接验证失败: {e}")));
+                    return Ok(());
                 }
                 return failed("i北航桥接跳转无效");
             }
@@ -841,7 +834,7 @@ async fn bridge(
             && current.path() == "/cas/redirect.html"
         {
             let prepared = bridge_get(http, net, SSO_LOGIN_URL, true, None).await?;
-            if prepared.status != 200 && !is_redirect(prepared.status) {
+            if prepared.status != 200 && !prepared.is_redirect_status() {
                 return failed("i北航桥接跳转无效");
             }
             current.set_path("/login");
@@ -849,7 +842,28 @@ async fn bridge(
             return failed("i北航桥接跳转无效");
         }
     }
-    failed("i北航桥接重定向次数超过上限")
+    failed("i北航桥接重定向过多")
+}
+
+async fn renew_or_login(
+    native: &Http,
+    config: &Config,
+    ticket: Option<Ticket>,
+    username: &str,
+    password: &str,
+) -> NResult<Session> {
+    if let Some(ticket) = ticket.filter(|t| config.corp_id == t.device.corp_id) {
+        match exchange(native, config, Arc::new(ticket)).await {
+            Ok(session) => {
+                tracing::debug!("i北航票据续期成功");
+                return Ok(session);
+            }
+            Err(e) => tracing::debug!("i北航票据续期失败，使用密码登录: {e}"),
+        }
+    }
+    let session = login_with_password(native, config, username, password).await?;
+    tracing::debug!("i北航密码登录成功");
+    Ok(session)
 }
 
 async fn establish(
@@ -866,26 +880,7 @@ async fn establish(
         return Ok(session);
     }
     let ticket = if fresh { None } else { load_ticket(app, account) };
-    let session = match ticket {
-        Some(ticket) if config.corp_id == ticket.device.corp_id => {
-            match exchange(native, config, Arc::new(ticket)).await {
-                Ok(session) => {
-                    tracing::debug!("i北航 TGT 续期成功");
-                    session
-                }
-                Err(e) => {
-                    tracing::debug!("i北航 TGT 续期失败，改用密码登录: {e}");
-                    login_with_password(native, config, username, password).await?
-                }
-            }
-        }
-        _ => {
-            let session = login_with_password(native, config, username, password).await?;
-            tracing::debug!("i北航密码登录成功");
-            session
-        }
-    };
-    let session = Arc::new(session);
+    let session = Arc::new(renew_or_login(native, config, ticket, username, password).await?);
     if let Err(e) = save_ticket(app, account, &session.ticket) {
         tracing::warn!("保存 i北航票据失败: {e}");
     }
@@ -897,9 +892,9 @@ fn native_buaa(e: NativeError) -> BuaaError {
     BuaaError::Other(e.to_string())
 }
 
-/// Log in through i北航 native OAuth and bridge into the CAS session of `net`; returns the display name.
-/// Any error means the caller should fall back to the plain SSO login.
-pub async fn try_login(app: &App, net: Net, student_id: &str, password: &str) -> Result<Option<String>> {
+/// Log in through the i北航 native channel and bridge into the login session of `net`; returns the bridged HTTP client.
+/// Any error means the caller should fall back to the plain login.
+pub async fn try_login(app: &App, net: Net, student_id: &str, password: &str) -> Result<Http> {
     let account = student_id.trim().to_ascii_uppercase();
     let native = native_client();
     let config = load_config(&native).await.map_err(native_buaa)?;
@@ -908,8 +903,8 @@ pub async fn try_login(app: &App, net: Net, student_id: &str, password: &str) ->
     let mut retried = false;
     loop {
         let http = http(app, net, false);
-        match bridge(app, &native, &http, net, &session).await {
-            Ok(name) => return Ok(name),
+        match bridge(&native, &http, net, &session).await {
+            Ok(()) => return Ok(http),
             Err(BridgeError::AuthorizeRejected(code)) if !retried => {
                 tracing::debug!("i北航原生授权被拒 ({code})，续期后重试");
                 retried = true;
@@ -923,18 +918,11 @@ pub async fn try_login(app: &App, net: Net, student_id: &str, password: &str) ->
     }
 }
 
-/// Authorize an OAuth URL with the i北航 native session (command 131) and return the callback URL.
-/// Establishes the session from cache, stored TGT or the account password as needed, and renews once if rejected.
+/// Authorize a URL with the i北航 native session and return the callback URL.
+/// Establishes the session from cache, stored ticket or the account password as needed, and renews once if rejected.
 pub async fn authorize_url(app: &App, authorization: &Url) -> Result<Url> {
     let _guard = app.auth.lock().await;
-    let account = app.account();
-    let password = account.password.as_deref().and_then(|p| app.cipher.decrypt(p));
-    let (student_id, Some(password)) = (account.student_id, password) else {
-        return Err(BuaaError::LoginFailed("尚未配置北航学号与密码".into()));
-    };
-    if student_id.is_empty() {
-        return Err(BuaaError::LoginFailed("尚未配置北航学号与密码".into()));
-    }
+    let (student_id, password) = account_credentials(app)?;
     let account_key = student_id.trim().to_ascii_uppercase();
     let native = native_client();
     let config = load_config(&native).await.map_err(native_buaa)?;

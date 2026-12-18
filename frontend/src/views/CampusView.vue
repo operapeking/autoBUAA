@@ -85,8 +85,17 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
           <span>{{ id === 'classroom' ? '今日课堂' : moduleNames[id] }}</span>
         </TabsTrigger>
       </TabsList>
-      <Card v-if="mod && tab !== 'classroom'" class="py-4">
+      <Card v-if="mod" class="py-4">
         <CardContent class="flex flex-col gap-3 text-sm sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-6">
+          <div v-if="tab === 'classroom'" class="flex items-center justify-between gap-3">
+            <Label for="classroom-auto-sign">自动签到</Label>
+            <Switch
+              id="classroom-auto-sign"
+              :model-value="mod.config_json.auto_sign !== false"
+              :disabled="busy"
+              @update:model-value="(value) => saveModule(mod!, { auto_sign: value })"
+            />
+          </div>
           <template v-if="tab === 'boya'">
             <div class="flex items-center justify-between gap-3">
               <Label for="auto-sign">自动签到与签退</Label>
@@ -108,7 +117,7 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
             </div>
           </template>
           <div v-if="tab === 'ygdk'" class="flex items-center justify-between gap-3">
-            <Label for="reminder-time">每日提醒时间</Label>
+            <Label for="reminder-time">提醒时间</Label>
             <Input
               id="reminder-time"
               class="w-32"
@@ -120,7 +129,7 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
             />
           </div>
           <div v-if="tab === 'td'" class="flex items-center justify-between gap-3">
-            <Label for="td-term-target">学期目标次数</Label>
+            <Label for="td-term-target">学期目标</Label>
             <Input
               id="td-term-target"
               class="w-24"
@@ -139,9 +148,7 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
       <Alert v-if="settingsError || error || mod?.last_error" variant="destructive">
         <AlertDescription>{{ settingsError || error || mod?.last_error }}</AlertDescription>
       </Alert>
-      <p v-if="mod && !mod.last_checked_at" class="text-sm text-muted-foreground">
-        首次使用请在设置中连接校园账号。
-      </p>
+      <p v-if="mod && !mod.last_checked_at" class="text-sm text-muted-foreground">尚未更新</p>
       <p v-if="loading" class="py-10 text-center text-sm text-muted-foreground" role="status">正在获取校园事务…</p>
       <TabsContent value="classroom">
         <ClassroomCourses v-if="data?.classroom" :courses="data.classroom" :busy="busy" @signed="refresh" />
@@ -182,11 +189,11 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
           <CardContent>
             <div v-if="sunshine" class="grid grid-cols-2 gap-5 sm:gap-10">
               <ProgressMetric label="本学期" :count="sunshine.term_count" :target="sunshine.term_target" />
-              <ProgressMetric label="本周" :count="sunshine.week_count" :target="sunshine.week_target" />
+              <ProgressMetric label="当前" :count="sunshine.week_count" :target="sunshine.week_target" />
             </div>
             <p v-else class="py-10 text-center text-sm text-muted-foreground">暂无打卡记录</p>
             <p v-if="data.sunshine.synced_at && mod?.last_error" class="mt-5 text-xs text-muted-foreground">
-              数据更新于 {{ formatTime(data.sunshine.synced_at) }}
+              更新于 {{ formatTime(data.sunshine.synced_at) }}
             </p>
           </CardContent>
         </Card>
@@ -214,10 +221,10 @@ async function changeField(item: ModuleConfigItem, key: 'term_target' | 'reminde
               </div>
             </template>
             <p v-if="fitness?.term_count == null" class="py-10 text-center text-sm text-muted-foreground">
-              当前学期暂无锻炼次数
+              当前学期暂无记录
             </p>
             <p v-if="data.fitness.synced_at && mod?.last_error" class="mt-5 text-xs text-muted-foreground">
-              数据更新于 {{ formatTime(data.fitness.synced_at) }}
+              更新于 {{ formatTime(data.fitness.synced_at) }}
             </p>
           </CardContent>
         </Card>

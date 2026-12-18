@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 
-/// All times are stored as UTC epoch milliseconds; JSON columns hold serde_json text.
+/// Times are stored as epoch timestamps; columns hold serialized text.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS notification_rules (
     event_type TEXT NOT NULL,
     module TEXT NOT NULL,
     enabled INTEGER NOT NULL,
-    advance_minutes INTEGER NOT NULL,
+    advance INTEGER NOT NULL,
     UNIQUE (event_type, module)
 );
 ";
@@ -107,7 +107,7 @@ pub fn get<T: DeserializeOwned>(c: &Connection, key: &str) -> Option<T> {
             tracing::error!("kv read {key}: {e}");
             None
         });
-    serde_json::from_str(&raw?).ok()
+    serde_json::from_str(&raw?).inspect_err(|e| tracing::warn!("kv decode {key}: {e}")).ok()
 }
 
 pub fn put<T: Serialize>(c: &Connection, key: &str, value: &T) -> rusqlite::Result<()> {

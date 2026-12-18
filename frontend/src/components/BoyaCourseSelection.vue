@@ -36,7 +36,7 @@ const rows = computed(() =>
   <Card aria-labelledby="boya-selection-title">
     <CardHeader>
       <CardTitle id="boya-selection-title">选择课程</CardTitle>
-      <CardAction class="text-sm text-muted-foreground">{{ courses.length }} 门</CardAction>
+      <CardAction class="text-sm text-muted-foreground">{{ courses.length }}</CardAction>
     </CardHeader>
     <CardContent>
       <p v-if="!courses.length" class="py-10 text-center text-sm text-muted-foreground">暂无可选课程</p>

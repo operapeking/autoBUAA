@@ -22,18 +22,19 @@ const LOGIN_URL: &str = "https://iclass.buaa.edu.cn:8347/app/user/login.action";
 const TODAY_URL: &str = "https://iclass.buaa.edu.cn:8347/app/course/get_stu_course_sched.action";
 const SCAN_URL: &str = "http://iclass.buaa.edu.cn:8081/eschool/app/course/stu_scan_sign.action";
 const TIMESTAMP_DIRECT_URL: &str = "http://iclass.buaa.edu.cn:8081/app/common/get_timestamp.action";
-const TIMESTAMP_VPN_URL: &str = "https://iclass.buaa.edu.cn:8347/app/common/get_timestamp.action";
+const TIMESTAMP_WEBVPN_URL: &str = "https://iclass.buaa.edu.cn:8347/app/common/get_timestamp.action";
 
-// WeCom (privatized) scan auth: the user scans once and the sign finishes server-side.
+// QR scan auth: the user scans once and the sign finishes server-side.
 const QYWX_BASE_URL: &str = "https://qywx.buaa.edu.cn";
 const SCAN_AUTH_APPID: &str = "ww11558f83e7dcb7cb";
 const SCAN_AUTH_AGENTID: &str = "1000191";
 const SECRET_URL: &str = "https://iclass.buaa.edu.cn:8346/app/course/get_sign_secret.action";
 const SUBMIT_URL: &str = "https://iclass.buaa.edu.cn:8346/app/course/stu_scan_sign.action";
-// iClass OAuth client used by the i北航 native session to issue the sign authorization code without a scan.
+// Authorization client used by the i北航 native session to issue the sign authorization code without a scan.
 const SCAN_OAUTH_URL: &str = "https://open.weixin.qq.com/connect/oauth2/authorize?appid=ww11558f83e7dcb7cb&redirect_uri=https%3A%2F%2Ficlass.buaa.edu.cn%3A8346%2F%3Ftype%3DjumpMyCenter%23%2FMyCenter&response_type=code&scope=snsapi_base&state=STATE&agentid=1000191#wechat_redirect";
 
-static JSONP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^[^(]*\((.*)\)\s*;?\s*$").unwrap());
+static JSONP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^[^(]*\((.*)\)\s*;?\s*$").expect("static jsonp regex"));
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Course {
@@ -88,7 +89,8 @@ fn is_allowed_login_hop(url: &str) -> bool {
 
 fn final_url_is_auth(url: &str) -> bool {
     is_vpn_gateway_url(url)
-        || host_port(url).is_none_or(|(_, host, _)| matches!(host.as_str(), "sso.buaa.edu.cn" | "d.buaa.edu.cn"))
+        || host_port(url)
+            .is_none_or(|(_, host, _)| matches!(host.as_str(), "sso.buaa.edu.cn" | "d.buaa.edu.cn" | "vpn.buaa.edu.cn"))
 }
 
 fn extract_login_name(url: &str) -> Option<String> {
@@ -103,7 +105,7 @@ fn parse_jsonp(body: &str) -> Option<Value> {
     serde_json::from_str::<Value>(&m[1]).ok().filter(Value::is_object)
 }
 
-pub fn parse_today_courses(payload: &Value) -> Result<Vec<Course>> {
+fn parse_today_courses(payload: &Value) -> Result<Vec<Course>> {
     let status = payload.get("STATUS");
     if matches!(status, Some(v) if v == 2 || v == "2") {
         return Ok(vec![]);
@@ -144,7 +146,7 @@ async fn resolve_login_name(http: &Http, net: Net) -> Result<String> {
             return Ok(name);
         }
         if looks_like_login_page(&resp.text()) || is_vpn_gateway_url(&resp.url) {
-            return Err(BuaaError::SessionExpired("SSO 会话未建立或已过期".into()));
+            return Err(BuaaError::SessionExpired("统一认证会话未建立或已过期".into()));
         }
         if !is_allowed_login_hop(&resp.url) {
             return err("课堂签到登录跳转到未允许的主机");
@@ -154,17 +156,17 @@ async fn resolve_login_name(http: &Http, net: Net) -> Result<String> {
             return Ok(name);
         }
         if is_vpn_gateway_url(&next) {
-            return Err(BuaaError::SessionExpired("WebVPN 会话未建立或已过期".into()));
+            return Err(BuaaError::SessionExpired("校外访问会话未建立或已过期".into()));
         }
         if !is_allowed_login_hop(&next) {
             return err("课堂签到登录跳转到未允许的主机");
         }
         current = route_url(&from_webvpn_url(&next), net);
     }
-    Err(BuaaError::SessionExpired("无法从课堂跳转流程解析 loginName，可能需要重新登录 SSO".into()))
+    Err(BuaaError::SessionExpired("无法从课堂跳转流程解析 loginName，可能需要重新登录统一认证".into()))
 }
 
-/// (user_id, session_id) for iClass, logging in through the SSO redirect chain when needed.
+/// (user_id, session_id) for iClass, logging in through the redirect chain when needed.
 async fn credential(app: &App, net: Net, force: bool) -> Result<(String, String)> {
     if !force {
         let cached = load_state(app, &state_key(net));
@@ -188,7 +190,7 @@ async fn credential(app: &App, net: Net, force: bool) -> Result<(String, String)
         )
         .await?;
     if resp.status != 200 {
-        return err(format!("课堂业务登录失败 (HTTP {})", resp.status));
+        return err(format!("课堂业务登录失败 (状态 {})", resp.status));
     }
     let data = resp.json().ok_or_else(|| BuaaError::Other("课堂业务登录响应无法解析".into()))?;
     if !is_success(data.get("STATUS")) {
@@ -204,7 +206,7 @@ async fn credential(app: &App, net: Net, force: bool) -> Result<(String, String)
     Ok((user, session))
 }
 
-/// Courses for `date` (YYYYMMDD), refreshing the SSO/iClass session once if expired.
+/// Courses for `date` (YYYYMMDD), refreshing the iClass session if expired.
 pub async fn today_courses(app: &App, net: Net, date: &str) -> Result<Vec<Course>> {
     for attempt in 0..2 {
         let (user, session) = match credential(app, net, attempt > 0).await {
@@ -220,7 +222,7 @@ pub async fn today_courses(app: &App, net: Net, date: &str) -> Result<Vec<Course
             .get(route_url(TODAY_URL, net))
             .query(&[("id", user.as_str()), ("dateStr", date)])
             .header("sessionId", session);
-        let resp = http.send(request).await?;
+        let resp = http.send_get(request).await?;
         if resp.status != 200 || final_url_is_auth(&resp.url) {
             clear_state(app, &state_key(net))?;
             if attempt == 0 {
@@ -243,16 +245,19 @@ pub async fn today_courses(app: &App, net: Net, date: &str) -> Result<Vec<Course
 }
 
 async fn fetch_sign_timestamp(app: &App, net: Net) -> Result<i64> {
-    let upstream = if net == Net::Direct { TIMESTAMP_DIRECT_URL } else { TIMESTAMP_VPN_URL };
+    let upstream = if net == Net::Direct { TIMESTAMP_DIRECT_URL } else { TIMESTAMP_WEBVPN_URL };
     let resp = http(app, net, false).get(&route_url(upstream, net)).await?;
+    if final_url_is_auth(&resp.url) {
+        return Err(BuaaError::SessionExpired("扫码签到时间戳接口认证失效".into()));
+    }
     if let Some(target) = resp.redirect_target().filter(|_| resp.is_redirect()) {
         if final_url_is_auth(&target) {
             return Err(BuaaError::SessionExpired("扫码签到时间戳接口认证失效".into()));
         }
-        return err(format!("扫码签到时间戳接口异常跳转 (HTTP {})", resp.status));
+        return err(format!("扫码签到时间戳接口异常跳转 (状态 {})", resp.status));
     }
     if resp.status != 200 {
-        return err(format!("扫码签到时间戳接口失败 (HTTP {})", resp.status));
+        return err(format!("扫码签到时间戳接口失败 (状态 {})", resp.status));
     }
     let data = resp.json().ok_or_else(|| BuaaError::Other("扫码签到时间戳响应无法解析".into()))?;
     if !is_success(data.get("STATUS")) {
@@ -282,7 +287,7 @@ pub async fn sign_qr(app: &App, net: Net, course_sched_id: &str) -> Result<(Stri
     Ok((format!("{SCAN_URL}?{query}"), timestamp))
 }
 
-/// Issue a WeCom QR-login key; returns (key, base64 PNG).
+/// Issue a QR-login key; returns (key, image).
 pub async fn start_scan_auth() -> Result<(String, String)> {
     let http = Http::plain(20);
     let resp = http
@@ -303,7 +308,7 @@ pub async fn start_scan_auth() -> Result<(String, String)> {
     Ok((key, STANDARD.encode(&img.body)))
 }
 
-/// Poll WeCom QR scan state; returns (status, auth_code once confirmed).
+/// Poll QR scan state; returns (status, auth_code once confirmed).
 pub async fn poll_scan_auth(key: &str, last_status: Option<&str>) -> Result<(String, Option<String>)> {
     let mut query = vec![("key", key)];
     query.extend(last_status.map(|s| ("lastStatus", s)));
@@ -316,20 +321,20 @@ pub async fn poll_scan_auth(key: &str, last_status: Option<&str>) -> Result<(Str
 
 async fn fetch_sign_secret(http: &Http, net: Net, code: &str) -> Result<Option<(String, String)>> {
     let resp = http.get_query(&route_url(SECRET_URL, net), &[("code", code)]).await?;
-    if resp.is_redirect() {
+    if resp.is_redirect() || final_url_is_auth(&resp.url) {
         return Err(BuaaError::SessionExpired("扫码签到密钥接口认证失效".into()));
     }
     if resp.status == 401 {
         return Ok(None);
     }
     if resp.status != 200 {
-        return err(format!("扫码签到密钥接口失败 (HTTP {})", resp.status));
+        return err(format!("扫码签到密钥接口失败 (状态 {})", resp.status));
     }
     let data = resp.json().ok_or_else(|| BuaaError::Other("扫码签到密钥响应无法解析".into()))?;
     if !is_success(data.get("STATUS")) {
         let msg = text(data.get("ERRMSG"));
         if msg.to_lowercase().contains("code") || msg.contains("授权") {
-            return Err(BuaaError::Terminal("企业微信授权码已失效，请重新扫码授权".into()));
+            return Err(BuaaError::Terminal("企业微信授权码已失效".into()));
         }
         return err(format!("扫码签到密钥接口返回失败状态: {:?}", data.get("STATUS")));
     }
@@ -357,14 +362,14 @@ fn oauth_code_from_callback(callback: &url::Url) -> Option<String> {
         .map(|(_, value)| value.trim().to_owned())
 }
 
-/// Obtain the iClass OAuth code from the i北航 native session instead of a WeCom QR authorization scan.
+/// Obtain the iClass authorization code from the i北航 native session instead of a QR scan.
 async fn native_auth_code(app: &App) -> Result<String> {
     let authorization = url::Url::parse(SCAN_OAUTH_URL).map_err(|_| BuaaError::Other("扫码授权地址无效".into()))?;
     let callback = ibuaa::authorize_url(app, &authorization).await?;
     oauth_code_from_callback(&callback).ok_or_else(|| BuaaError::Other("i 北航未返回有效的 iClass 授权码".into()))
 }
 
-/// (user_id, session_id, taskid, signSecret); `code` is a WeCom scan auth code, or None for native OAuth.
+/// (user_id, session_id, taskid, signSecret); `code` is a scan auth code, or None for the native session.
 async fn sign_material(app: &App, net: Net, code: Option<&str>) -> Result<(String, String, String, String)> {
     let (user, session) = credential(app, net, false).await?;
     let client = http(app, net, false);
@@ -377,7 +382,7 @@ async fn sign_material(app: &App, net: Net, code: Option<&str>) -> Result<(Strin
     }
     clear_state(app, &state_key(net))?;
     if code.is_some() {
-        return Err(BuaaError::SessionExpired("课堂业务会话已失效，请重新扫码授权".into()));
+        return Err(BuaaError::SessionExpired("课堂业务会话已失效".into()));
     }
     let (user, session) = credential(app, net, true).await?;
     let client = http(app, net, false);
@@ -386,7 +391,7 @@ async fn sign_material(app: &App, net: Net, code: Option<&str>) -> Result<(Strin
         Some((task, secret)) => Ok((user, session, task, secret)),
         None => {
             clear_state(app, &state_key(net))?;
-            Err(BuaaError::SessionExpired("课堂业务会话已失效，请重新登录后再试".into()))
+            Err(BuaaError::SessionExpired("课堂业务会话已失效".into()))
         }
     }
 }
@@ -412,15 +417,15 @@ async fn not_done(app: &App, net: Net, id: &str, date: &str) -> Result<SignResul
     }))
 }
 
-/// Sign in without any scan authorization: the iClass OAuth code comes from the i北航 native session.
+/// Sign in without any scan authorization: the iClass authorization code comes from the i北航 native session.
 pub async fn auto_sign(app: &App, net: Net, id: &str, date: &str) -> Result<SignResult> {
     scan_sign(app, net, id, None, date).await
 }
 
-/// Complete the WeCom scan-sign server-side with an OAuth code (from WeCom scan auth, or native when None).
+/// Complete the scan-sign server-side with an authorization code (from scan auth, or native when None).
 pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: &str) -> Result<SignResult> {
     if code.is_some_and(|code| code.trim().is_empty()) {
-        return Err(BuaaError::Terminal("缺少企业微信授权码，请重新扫码授权".into()));
+        return Err(BuaaError::Terminal("缺少企业微信授权码".into()));
     }
     let courses = today_courses(app, net, date).await?;
     let Some(target) = courses.iter().find(|c| c.course_sched_id == id) else {
@@ -434,7 +439,7 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: 
     let http = http(app, net, false);
     let timestamp = fetch_sign_timestamp(app, net).await?.to_string();
     let alphabet: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
-    let nonce: String = (0..8).map(|_| *alphabet.choose(&mut rand::rng()).unwrap()).collect();
+    let nonce: String = (0..8).map(|_| *alphabet.choose(&mut rand::rng()).expect("non-empty alphabet")).collect();
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(format!("JYDSIGN{task}{nonce}stu_scan_sign").as_bytes());
     let signature = hex::encode(mac.finalize().into_bytes());
@@ -450,7 +455,7 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: 
             ("signature", &signature),
         ])
         .header("sessionid", session);
-    let resp = match http.send(request).await {
+    let resp = match http.send_post(request).await {
         Err(BuaaError::Timeout(_)) => return unknown(app, net, id, date, "课堂签到请求超时，结果待确认").await,
         other => other?,
     };
@@ -458,9 +463,9 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: 
         if target.contains("error.jsp") {
             return confirmed(app, net, id, date)
                 .await
-                .ok_or_else(|| BuaaError::Terminal("学校拒绝了本次扫码签到提交，请确认签到仍在进行".into()));
+                .ok_or_else(|| BuaaError::Terminal("学校拒绝了该签到请求".into()));
         }
-        let msg = format!("课堂签到异常跳转 (HTTP {})，结果待确认", resp.status);
+        let msg = format!("课堂签到异常跳转 (状态 {})，结果待确认", resp.status);
         return unknown(app, net, id, date, &msg).await;
     }
     if resp.status != 200 {
@@ -480,7 +485,7 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: 
     if action != 0 && action != 200 {
         let msg = text(body.get("ERRMSG"));
         if msg.contains("过期") || msg.contains("时间") || msg.to_lowercase().contains("timestamp") {
-            let msg = if msg.is_empty() { "签到已过期，请重新扫码".into() } else { msg };
+            let msg = if msg.is_empty() { "签到已过期".into() } else { msg };
             return confirmed(app, net, id, date).await.ok_or(BuaaError::Terminal(msg));
         }
         return not_done(app, net, id, date).await;

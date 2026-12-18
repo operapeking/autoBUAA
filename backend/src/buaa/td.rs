@@ -13,8 +13,10 @@ const ENTRY_URL: &str = "http://10.212.28.38/index.php";
 const OVERVIEW_URL: &str = "http://10.212.28.38/main.php?module=stu&title=stu_sun_score";
 const CODES: [&str; 4] = ["888", "802", "803", "804"];
 
-static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bvar\s+xn\s*=\s*['"](\d{4}-\d{4})['"]"#).unwrap());
-static TERM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bvar\s+xq\s*=\s*['"]([12])['"]"#).unwrap());
+static YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bvar\s+xn\s*=\s*['"](\d{4}-\d{4})['"]"#).expect("static year regex"));
+static TERM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bvar\s+xq\s*=\s*['"]([12])['"]"#).expect("static term regex"));
 
 #[derive(Serialize, Deserialize)]
 pub struct Overview {
@@ -32,16 +34,16 @@ fn count(cell: &str) -> Result<f64> {
     if value.is_empty() {
         return Ok(0.0);
     }
-    let n: f64 = value.parse().map_err(|_| BuaaError::Other("体能锻炼次数格式无效".into()))?;
+    let n: f64 = value.parse().map_err(|_| BuaaError::Other("体能锻炼记录格式无效".into()))?;
     if !n.is_finite() || !(0.0..=1_000_000.0).contains(&n) {
-        return err("体能锻炼次数超出有效范围");
+        return err("体能锻炼记录超出有效范围");
     }
     Ok(n)
 }
 
 fn tables(html: &str) -> Vec<Vec<Vec<String>>> {
     let doc = scraper::Html::parse_document(html);
-    let sel = |s| scraper::Selector::parse(s).unwrap();
+    let sel = |s| scraper::Selector::parse(s).expect("static html selector");
     let (table, tr, cell) = (sel("table"), sel("tr"), sel("td, th"));
     doc.select(&table)
         .map(|t| {
@@ -52,7 +54,7 @@ fn tables(html: &str) -> Vec<Vec<Vec<String>>> {
         .collect()
 }
 
-pub fn parse_overview(html: &str) -> Result<Overview> {
+fn parse_overview(html: &str) -> Result<Overview> {
     let (Some(year), Some(term)) = (YEAR_RE.captures(html), TERM_RE.captures(html)) else {
         return err("健康云页面缺少当前学年学期");
     };
@@ -75,7 +77,7 @@ pub fn parse_overview(html: &str) -> Result<Overview> {
         let mut counts = [None; 4];
         for (slot, column) in counts.iter_mut().zip(&columns) {
             if let (Some(row), Some(col)) = (row, column) {
-                let cell = row.get(*col).ok_or_else(|| BuaaError::Other("健康云次数表格结构无效".into()))?;
+                let cell = row.get(*col).ok_or_else(|| BuaaError::Other("健康云记录表格结构无效".into()))?;
                 *slot = Some(count(cell)?);
             }
         }
@@ -90,7 +92,7 @@ pub fn parse_overview(html: &str) -> Result<Overview> {
             running_count,
         });
     }
-    err("健康云页面缺少体能锻炼次数表格")
+    err("健康云页面缺少体能锻炼表格")
 }
 
 async fn get(http: &Http, url: &str, net: Net) -> Result<String> {
@@ -99,7 +101,7 @@ async fn get(http: &Http, url: &str, net: Net) -> Result<String> {
         return Err(BuaaError::SessionExpired("健康云统一认证会话已过期".into()));
     }
     if resp.status != 200 {
-        return err(format!("健康云请求失败 (HTTP {})", resp.status));
+        return err(format!("健康云请求失败 (状态 {})", resp.status));
     }
     Ok(resp.text())
 }

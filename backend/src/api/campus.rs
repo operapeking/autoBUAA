@@ -1,6 +1,5 @@
 //! 校园事务: classroom, boya, ygdk and td routes.
 
-use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use axum::Json;
@@ -13,7 +12,6 @@ use serde_json::{Value, json};
 use super::{Admin, ApiError, ApiResult, AppRef};
 use crate::buaa::{self, BuaaError, boya, classroom};
 use crate::modules::{self, BoyaCache, ClassroomCache, Snapshot};
-use crate::scheduler::{TaskType, Trigger, cancel_schedule, upsert_schedule};
 use crate::util::{iso, now, now_sh};
 use crate::{App, db};
 
@@ -39,7 +37,7 @@ pub fn routes() -> Router<AppRef> {
         .route("/td/sync", post(td_sync))
 }
 
-/// Run a manual refresh under the module lock; upstream failures become HTTP 400.
+/// Run a manual refresh under the module lock; upstream failures become errors.
 async fn run_sync<T>(app: &App, module: &str, sync: impl Future<Output = buaa::Result<T>>) -> ApiResult<T> {
     let _lock = app.lock(module).await;
     sync.await.map_err(|e| {
@@ -128,27 +126,11 @@ async fn auto_sign(_: Admin, State(app): State<AppRef>, Path(id): Path<String>) 
     Ok(Json(json!({ "ok": result.success, "already_signed": result.already_signed, "message": result.message })))
 }
 
-fn reservation_key(course_id: i64) -> String {
-    format!("boya:reserve:{course_id}")
-}
-
 async fn boya_courses(_: Admin, State(app): State<AppRef>) -> ApiResult {
     let now = now();
     let (cache, stats, completed, reservations, campus, filter) = {
         let c = app.db.conn();
-        let keys = |sql: &str| -> rusqlite::Result<Vec<(String, String)>> {
-            c.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-        };
-        let completed: HashSet<String> = keys(
-            "SELECT key, status FROM schedules WHERE module = 'boya' AND status = 'completed' AND last_result_status = 'succeeded'",
-        )?
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-        let reservations: HashMap<String, String> =
-            keys(&format!("SELECT key, status FROM schedules WHERE task_type = '{}'", TaskType::BoyaSelect.as_str()))?
-                .into_iter()
-                .collect();
+        let (completed, reservations) = modules::boya_schedule_states(&c)?;
         let account: buaa::Account = db::get(&c, "account").unwrap_or_default();
         let filter =
             modules::get_module(&c, "boya").config.get("filter_by_campus").and_then(Value::as_bool).unwrap_or(true);
@@ -176,7 +158,7 @@ async fn boya_courses(_: Admin, State(app): State<AppRef>) -> ApiResult {
                 "sign_method": c.sign_method,
                 "has_autonomous_sign": c.has_autonomous_sign,
                 "selected": c.selected,
-                "reservation_status": reservations.get(&reservation_key(c.course_id)),
+                "reservation_status": reservations.get(&modules::boya_reservation_key(c.course_id)),
                 "chosen_id": c.chosen_id,
                 "course_start": iso(course_start),
                 "course_end": iso(course_end),
@@ -193,8 +175,8 @@ async fn boya_courses(_: Admin, State(app): State<AppRef>) -> ApiResult {
                 "signin_end": iso(signin_end),
                 "signout_start": iso(signout_start),
                 "signout_end": iso(signout_end),
-                "signin_done": !matches!(c.checkin, None | Some(0)) || completed.contains(&format!("boya:sign:{}", c.course_id)),
-                "signout_done": c.pass_status == Some(1) || completed.contains(&format!("boya:signout:{}", c.course_id)),
+                "signin_done": !matches!(c.checkin, None | Some(0)) || completed.contains(&modules::boya_sign_key(c.course_id, 1)),
+                "signout_done": c.pass_status == Some(1) || completed.contains(&modules::boya_sign_key(c.course_id, 2)),
                 "checkin": c.checkin,
                 "pass_status": c.pass_status,
                 "score": c.score,
@@ -228,11 +210,7 @@ async fn boya_reserve(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>) 
         return Err(ApiError::bad("课程选课时间无效或已截止"));
     }
     let tx = c.transaction()?;
-    let params = json!({"course_id": id, "course_name": course.name});
-    let name = format!("博雅预约报名: {}", course.name);
-    // Try every 10 minutes while selection is open.
-    let trigger = Trigger::window(start, end, 600);
-    let (_, status) = upsert_schedule(&tx, &reservation_key(id), &name, TaskType::BoyaSelect, &params, &trigger)?;
+    let status = modules::upsert_boya_reservation(&tx, id, &course.name, start, end)?;
     tx.commit()?;
     Ok(Json(json!({ "ok": true, "status": status })))
 }
@@ -240,14 +218,7 @@ async fn boya_reserve(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>) 
 async fn boya_cancel_reservation(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>) -> ApiResult {
     let _lock = app.lock("boya").await;
     let c = app.db.conn();
-    let schedule: Option<i64> = rusqlite::OptionalExtension::optional(c.query_row(
-        "SELECT id FROM schedules WHERE key = ?",
-        [reservation_key(id)],
-        |r| r.get(0),
-    ))?;
-    if let Some(schedule) = schedule {
-        cancel_schedule(&c, schedule)?;
-    }
+    modules::cancel_boya_reservation(&c, id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -275,7 +246,7 @@ struct SignQuery {
 async fn boya_sign(_: Admin, State(app): State<AppRef>, Path(id): Path<i64>, Query(q): Query<SignQuery>) -> ApiResult {
     let sign_type = q.sign_type.unwrap_or(1);
     if !(1..=2).contains(&sign_type) {
-        return Err(ApiError::bad("sign_type 只能为 1 或 2"));
+        return Err(ApiError::bad("sign_type 无效"));
     }
     let app = &*app;
     boya_write(app, async move {

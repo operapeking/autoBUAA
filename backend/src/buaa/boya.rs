@@ -31,26 +31,26 @@ const RSA_MODULUS: &str = "e51cc4370791ac5a709eecd968d58886fd89877653a228e493e5a
 const KEY_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678";
 
 static RSA_KEY: LazyLock<PublicKey> = LazyLock::new(|| {
-    let n = hex::decode(RSA_MODULUS).unwrap();
+    let n = hex::decode(RSA_MODULUS).expect("static rsa modulus");
     PublicKey::new(BoxedUint::from_be_slice_vartime(&n), BoxedUint::from_be_slice_vartime(&[1, 0, 1]))
         .expect("bykc public key")
 });
 
-/// Per-request AES-128-ECB key, sent RSA-encrypted in the `Ak` header.
-pub struct Crypto([u8; 16]);
+/// Per-request key, sent encrypted in the `Ak` header.
+struct Crypto([u8; 16]);
 
 impl Crypto {
-    pub fn new() -> Self {
+    fn new() -> Self {
         let mut rng = rand::rng();
-        Self(std::array::from_fn(|_| *KEY_ALPHABET.choose(&mut rng).unwrap()))
+        Self(std::array::from_fn(|_| *KEY_ALPHABET.choose(&mut rng).expect("non-empty alphabet")))
     }
 
-    pub fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
+    fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
         let sealed = ecb::Encryptor::<Aes128>::new(&self.0.into()).encrypt_padded_vec::<Pkcs7>(plaintext);
         Value::String(STANDARD.encode(sealed)).to_string().into_bytes()
     }
 
-    pub fn decrypt(&self, body: &[u8]) -> Option<Value> {
+    fn decrypt(&self, body: &[u8]) -> Option<Value> {
         let encoded: String = serde_json::from_slice(body).ok()?;
         let raw = STANDARD.decode(encoded).ok()?;
         let plain = ecb::Decryptor::<Aes128>::new(&self.0.into()).decrypt_padded_vec::<Pkcs7>(&raw).ok()?;
@@ -62,7 +62,7 @@ impl Crypto {
     }
 
     /// Encrypted body plus the `Ak`/`Sk`/`Ts` signature headers.
-    pub fn request(&self, payload: &Value) -> (Vec<u8>, [(&'static str, String); 3]) {
+    fn request(&self, payload: &Value) -> (Vec<u8>, [(&'static str, String); 3]) {
         let plaintext = payload.to_string();
         let digest = hex::encode(Sha1::digest(plaintext.as_bytes()));
         let headers = [
@@ -118,7 +118,7 @@ pub fn parse_dt(value: Option<&str>) -> Option<Time> {
     parse_sh(value?, &["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"])
 }
 
-/// (start, end) of the sign-in (1) or sign-out (2) window.
+/// (start, end) of the sign-in or sign-out window.
 pub fn sign_window(config: &Value, sign_type: i64) -> (Option<Time>, Option<Time>) {
     let prefix = if sign_type == 1 { "sign" } else { "signOut" };
     let get = |suffix: &str| parse_dt(config.get(format!("{prefix}{suffix}")).and_then(Value::as_str));
@@ -142,7 +142,7 @@ fn parse_sign_config(raw: Option<&Value>) -> Value {
     }
 }
 
-pub fn parse_course(raw: &Value) -> Course {
+fn parse_course(raw: &Value) -> Course {
     let sign_config = parse_sign_config(raw.get("courseSignConfig"));
     let has_points = sign_config.get("signPointList").and_then(Value::as_array).is_some_and(|p| !p.is_empty());
     let has_auto = has_points || parse_int(raw.get("courseSignType")) == Some(2);
@@ -218,11 +218,12 @@ fn parse_statistics(raw: &Value) -> Stats {
 }
 
 static SHAHE_CODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:J\d+|SH\d+|教\d+|实\d+)-\d+").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[^A-Za-z0-9])(?:J\d+|SH\d+|教\d+|实\d+)-\d+").expect("static shahe regex"));
 static XUEYUANLU_MAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)主(?:楼|南|北|中|东|西|[A-Za-z])?\d+").unwrap());
-static XUEYUANLU_WING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9])[A-H]\d{3}(?:$|[^-\dA-Za-z])").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)主(?:楼|南|北|中|东|西|[A-Za-z])?\d+").expect("static xueyuanlu main regex"));
+static XUEYUANLU_WING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9])[A-H]\d{3}(?:$|[^-\dA-Za-z])").expect("static xueyuanlu wing regex")
+});
 const XUEYUANLU_KEYWORDS: [&str; 13] = [
     "晨兴音乐厅",
     "音乐厅",
@@ -240,7 +241,7 @@ const XUEYUANLU_KEYWORDS: [&str; 13] = [
 ];
 
 /// Actual campus: prefer one explicit open campus, then fall back to the location text.
-pub fn infer_campus(course: &Course) -> String {
+fn infer_campus(course: &Course) -> String {
     let campuses: Vec<&str> = course.campus.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
     if let [only] = campuses[..]
         && !only.contains("全部")
@@ -338,7 +339,7 @@ pub fn sign_coordinates(config: &Value) -> Result<(f64, f64)> {
         .collect();
     let mut rng = rand::rng();
     let &(lat, lng, radius) =
-        points.choose(&mut rng).ok_or_else(|| BuaaError::Terminal("课程平台缺少自主签到位置配置".into()))?;
+        points.choose(&mut rng).ok_or_else(|| BuaaError::Terminal("课程平台缺少自主签到地点配置".into()))?;
     if radius <= 0.0 {
         return Ok((lat, lng));
     }
@@ -419,7 +420,7 @@ async fn ensure_token(app: &App, net: Net, force: bool) -> Result<String> {
             return Ok(token);
         }
     }
-    Err(BuaaError::SessionExpired("无法获取博雅业务 token，可能需要重新登录 SSO".into()))
+    Err(BuaaError::SessionExpired("无法获取博雅业务 token，可能需要重新登录统一认证".into()))
 }
 
 /// Call a BYKC API. Writes (`non_idempotent`) never retry and report ambiguous outcomes.
@@ -449,7 +450,7 @@ async fn call(app: &App, net: Net, api: &str, payload: Value, non_idempotent: bo
         for (name, value) in signed {
             request = request.header(name, value);
         }
-        let resp = match http.send(request).await {
+        let resp = match http.send_post(request).await {
             Err(BuaaError::Timeout(_)) if non_idempotent => return Err(unknown("超时")),
             Err(BuaaError::Timeout(e)) => return Err(BuaaError::Other(format!("博雅请求 {api} 超时: {e}"))),
             other => other?,
@@ -556,12 +557,14 @@ pub fn semester_window(config: &Value, now: Time) -> (String, String) {
     let semesters = config.get("semester").and_then(Value::as_array).cloned().unwrap_or_default();
     let field = |s: &Value, k: &str| s.get(k).and_then(Value::as_str).map(str::to_owned);
     for s in &semesters {
-        let (start, end) = (field(s, "semesterStartDate"), field(s, "semesterEndDate"));
-        if let (Some(a), Some(b)) = (parse_dt(start.as_deref()), parse_dt(end.as_deref()))
+        let (Some(start), Some(end)) = (field(s, "semesterStartDate"), field(s, "semesterEndDate")) else {
+            continue;
+        };
+        if let (Some(a), Some(b)) = (parse_dt(Some(&start)), parse_dt(Some(&end)))
             && a <= now
             && now <= b
         {
-            return (start.unwrap(), end.unwrap());
+            return (start, end);
         }
     }
     let latest = semesters.iter().max_by_key(|s| field(s, "semesterEndDate").unwrap_or_default());
@@ -593,7 +596,6 @@ mod tests {
         assert_eq!(STANDARD.decode(&headers[0].1).unwrap().len(), 128);
     }
 
-    // Campus inference vectors from the previous Python implementation.
     #[test]
     fn campus_inference() {
         for (loc, expected) in [

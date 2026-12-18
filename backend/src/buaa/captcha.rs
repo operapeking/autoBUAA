@@ -1,5 +1,4 @@
-//! Offline recognition of the SSO image captcha with the ddddocr `common_old` model (MIT, see assets/captcha).
-//! The converted model, preprocessing and CTC decoding follow UBAA (github.com/BUAASubnet/UBAA).
+//! Offline recognition of the image captcha.
 
 use std::io::{Cursor, Read};
 use std::sync::{Arc, OnceLock};
@@ -12,7 +11,7 @@ type Model = Arc<TypedRunnableModel>;
 const INPUT_WIDTH: u32 = 170;
 const INPUT_HEIGHT: u32 = 64;
 const CLASS_COUNT: usize = 8210;
-const MAX_IMAGE_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_SIZE: usize = 512 * 1024;
 const MAX_SIDE: u32 = 1024;
 
 static MODEL: OnceLock<Option<(Model, Vec<String>)>> = OnceLock::new();
@@ -33,12 +32,12 @@ fn load() -> Option<(Model, Vec<String>)> {
     (charset.len() == CLASS_COUNT).then_some((model, charset))
 }
 
-fn decode(bytes: &[u8]) -> Option<RgbImage> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+fn decode(data: &[u8]) -> Option<RgbImage> {
+    if data.is_empty() || data.len() > MAX_IMAGE_SIZE {
         return None;
     }
-    let format = image::guess_format(bytes).ok().filter(|f| matches!(f, ImageFormat::Jpeg | ImageFormat::Png))?;
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let format = image::guess_format(data).ok().filter(|f| matches!(f, ImageFormat::Jpeg | ImageFormat::Png))?;
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -48,8 +47,8 @@ fn decode(bytes: &[u8]) -> Option<RgbImage> {
 }
 
 /// The six-character lowercase answer, or None when the image or model cannot produce one.
-pub fn recognize(bytes: &[u8]) -> Option<String> {
-    let source = decode(bytes)?;
+fn recognize(data: &[u8]) -> Option<String> {
+    let source = decode(data)?;
     let mut padded = RgbImage::from_pixel(source.width() + 10, source.height(), Rgb([255, 255, 255]));
     imageops::replace(&mut padded, &source, 5, 0);
     let scaled = imageops::resize(&padded, INPUT_WIDTH, INPUT_HEIGHT, imageops::FilterType::Lanczos3);
@@ -62,7 +61,7 @@ pub fn recognize(bytes: &[u8]) -> Option<String> {
     if logits.shape().last().copied()? != CLASS_COUNT {
         return None;
     }
-    // Greedy CTC: best class per step, collapse repeats, drop blank (index 0).
+    // Greedy decoding: best class per step, collapse repeats, drop blanks.
     let mut previous = usize::MAX;
     let mut answer = String::new();
     for scores in logits.as_slice()?.as_chunks::<CLASS_COUNT>().0 {
@@ -77,8 +76,8 @@ pub fn recognize(bytes: &[u8]) -> Option<String> {
 }
 
 /// `recognize` on the blocking pool (model inference is CPU-bound).
-pub async fn recognize_async(bytes: Vec<u8>) -> Option<String> {
-    tokio::task::spawn_blocking(move || recognize(&bytes)).await.ok().flatten()
+pub async fn recognize_async(data: Vec<u8>) -> Option<String> {
+    tokio::task::spawn_blocking(move || recognize(&data)).await.ok().flatten()
 }
 
 #[cfg(test)]

@@ -7,9 +7,9 @@ pub fn now() -> Time {
     Utc::now()
 }
 
-/// Business time zone (Asia/Shanghai has had no DST since 1991).
+/// Business time zone.
 pub fn tz() -> FixedOffset {
-    FixedOffset::east_opt(8 * 3600).unwrap()
+    FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
 }
 
 pub fn now_sh() -> DateTime<FixedOffset> {
@@ -20,12 +20,12 @@ pub fn fmt_sh(t: Time, format: &str) -> String {
     t.with_timezone(&tz()).format(format).to_string()
 }
 
-/// API timestamps: ISO 8601 in Shanghai time.
+/// API timestamps in Shanghai time.
 pub fn iso(t: Option<Time>) -> Option<String> {
     t.map(|t| t.with_timezone(&tz()).to_rfc3339_opts(SecondsFormat::Secs, false))
 }
 
-/// Parse a naive Shanghai date-time (first 19 chars) with the first matching format.
+/// Parse a naive Shanghai date-time with the first matching format.
 pub fn parse_sh(value: &str, formats: &[&str]) -> Option<Time> {
     let text = value.trim();
     let text = text.get(..19).unwrap_or(text);
@@ -33,15 +33,15 @@ pub fn parse_sh(value: &str, formats: &[&str]) -> Option<Time> {
     Some(tz().from_local_datetime(&naive).single()?.with_timezone(&Utc))
 }
 
-pub fn ms(t: Time) -> i64 {
+pub fn epoch(t: Time) -> i64 {
     t.timestamp_millis()
 }
 
-pub fn from_ms(v: Option<i64>) -> Option<Time> {
+pub fn from_epoch(v: Option<i64>) -> Option<Time> {
     v.and_then(DateTime::from_timestamp_millis)
 }
 
-/// Python-style `str(value or "")` for loosely typed upstream JSON.
+/// Stringify loosely typed upstream values, treating empty and zero values as empty.
 pub fn text(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
@@ -55,7 +55,7 @@ pub fn opt_text(v: Option<&Value>) -> Option<String> {
     Some(text(v)).filter(|s| !s.is_empty())
 }
 
-/// Lenient integer parsing for upstream JSON fields (bools and blanks are None).
+/// Lenient integer parsing for upstream fields (bools and blanks are None).
 pub fn parse_int(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
@@ -75,8 +75,8 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
+pub fn random_hex(length: usize) -> String {
+    let mut buf = vec![0u8; length];
     rand::fill(&mut buf[..]);
     hex::encode(buf)
 }

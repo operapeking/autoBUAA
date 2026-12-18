@@ -33,9 +33,9 @@ function executionTimes(execution: ExecutionItem) {
     { label: '开始执行', value: execution.started_at },
     { label: '执行结束', value: execution.finished_at },
     {
-      label: '下次重试',
+      label: '重试时间',
       value: ['pending', 'waiting', 'pending_confirm'].includes(execution.status)
-        ? execution.resume_at || execution.next_retry_at
+        ? execution.next_retry_at
         : null,
     },
   ];
@@ -45,7 +45,7 @@ function notificationTimes(event: NotificationEvent) {
   return [
     { label: '创建时间', value: event.created_at },
     { label: delivery?.status === 'succeeded' ? '发送时间' : '最近尝试', value: delivery?.attempted_at },
-    { label: '下次发送', value: event.status === 'pending' ? event.next_retry_at : null },
+    { label: '计划发送', value: event.status === 'pending' ? event.next_retry_at : null },
   ];
 }
 function notificationText(event: NotificationEvent) {
@@ -118,7 +118,7 @@ function notificationText(event: NotificationEvent) {
               :status-text="schedule.blocking_reason && schedule.status === 'enabled' ? '受阻' : undefined"
               :description="schedule.status === 'enabled' ? schedule.blocking_reason : null"
               :times="[
-                { label: '下次执行', value: schedule.status === 'enabled' ? schedule.next_run_at : null },
+                { label: '计划执行', value: schedule.status === 'enabled' ? schedule.next_run_at : null },
               ]"
             />
           </CardContent>
