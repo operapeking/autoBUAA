@@ -14,7 +14,11 @@ npm --prefix frontend run build   # includes vue-tsc type checking
 
 Backend is a single Rust binary (`backend/`, axum + tokio + rusqlite). It serves `frontend/dist` and `/api/v1`.
 
-- `src/buaa/`: upstream adapters (SSO/WebVPN session + cookie jar in `mod.rs`, `webvpn`, `sso`, `classroom`, `boya`, `ygdk`, `td`). Only session/account state is written from here.
+- `src/buaa/`: upstream adapters (SSO/WebVPN session + cookie jar in `mod.rs`, `webvpn`, `sso`, `ibuaa`, `captcha`, `classroom`, `boya`, `ygdk`, `td`). Only session/account state is written from here.
+- Network routes: `direct` and `webvpn` (d.buaa.edu.cn). vpn.buaa.edu.cn is now Sangfor aTrust 2.0 (old `/por/*.csp` API returns 404); the legacy `vpn_buaa` setting deserializes to `webvpn`.
+- `sso::login` holds `app.auth` for its whole run so concurrent module logins don't rotate each other's captcha/execution. Image captchas are first solved offline (`captcha.rs`, ddddocr model in `backend/assets/captcha/`, ported from UBAA) up to 3 times before the manual prompt.
+- `sso::login` first tries `ibuaa::try_login` (i北航 WeCom native protocol on qywx.buaa.edu.cn → `mc-wx` OAuth bridge into CAS, ported from UBAA), which avoids the password form and captcha. The TGT is encrypted in kv `session:ibuaa` and the in-memory session lives in `App.ibuaa`; any failure falls back to the plain SSO flow. TGT renewal happens before password login; the ticket is discarded when plain SSO rejects credentials or account settings change. Native sessions are mutually exclusive between Windows i北航 clients.
+- Classroom sign-in (`classroom::scan_sign` / `auto_sign`): `scan-sign` uses a WeCom QR `code`; `auto-sign` (免授权签到) gets the iClass OAuth `code` from `ibuaa::authorize_url` (command 131) instead. Both then call `get_sign_secret.action` and submit `stu_scan_sign.action` with the JYDSIGN HMAC-SHA256 signature.
 - `src/scheduler.rs`: triggers (interval/daily/window), schedule upsert, claim/execute/finalize loop. Business-agnostic.
 - `src/notify.rs`: deduplicated notification events, rules, Bark delivery with retries.
 - `src/modules.rs`: module settings, `reconcile` (fixed refresh schedules per module; no on/off switch), platform syncs that plan reminders/windows via `CourseRefresh`. Refresh cadence: classroom/boya hourly, ygdk daily at `reminder_time`, td daily; boya reservations poll every 10 minutes inside the selection window.

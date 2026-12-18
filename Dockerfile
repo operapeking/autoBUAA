@@ -12,6 +12,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
+COPY backend/assets ./assets
 RUN cargo build --release --locked
 
 FROM alpine:3

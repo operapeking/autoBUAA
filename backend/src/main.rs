@@ -33,6 +33,10 @@ pub struct App {
     pub inflight: Mutex<HashSet<i64>>,
     pub heartbeat: Mutex<Option<Time>>,
     pub delivery: tokio::sync::Mutex<()>,
+    /// Serializes SSO logins across modules and the API.
+    pub auth: tokio::sync::Mutex<()>,
+    /// Cached i北航 native session for the native-login path.
+    pub ibuaa: buaa::ibuaa::Cache,
 }
 
 impl App {
@@ -111,6 +115,8 @@ async fn main() -> std::process::ExitCode {
         inflight: Mutex::default(),
         heartbeat: Mutex::default(),
         delivery: tokio::sync::Mutex::default(),
+        auth: tokio::sync::Mutex::default(),
+        ibuaa: Default::default(),
     });
     {
         let c = app.db.conn();

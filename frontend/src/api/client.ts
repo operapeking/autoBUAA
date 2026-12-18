@@ -2,7 +2,7 @@ export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
 }
-export type NetworkMode = 'direct' | 'webvpn' | 'vpn_buaa';
+export type NetworkMode = 'direct' | 'webvpn';
 export type CampusOption = '北京' | '学院路' | '沙河' | '杭州';
 export interface ModuleConfigItem {
   module: string;
@@ -38,6 +38,11 @@ export interface ScanAuthStart {
 export interface ScanAuthPoll {
   status: string;
   auth_code: string | null;
+}
+export interface ClassroomSignResult {
+  ok: boolean;
+  already_signed?: boolean;
+  message: string;
 }
 export interface BoyaCourse {
   signin_start?: string | null;
@@ -202,10 +207,8 @@ export const api = {
         `/classroom/scan-auth/${encodeURIComponent(key)}${lastStatus ? `?last_status=${encodeURIComponent(lastStatus)}` : ''}`,
       ),
     scanSign: (id: string, code: string) =>
-      post<{ ok: boolean; already_signed?: boolean; message: string }>(
-        `/classroom/scan-sign/${encodeURIComponent(id)}`,
-        { code },
-      ),
+      post<ClassroomSignResult>(`/classroom/scan-sign/${encodeURIComponent(id)}`, { code }),
+    autoSign: (id: string) => post<ClassroomSignResult>(`/classroom/auto-sign/${encodeURIComponent(id)}`),
   },
   boya: {
     sync: () => post('/boya/sync'),

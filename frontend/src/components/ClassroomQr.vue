@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 const props = defineProps<{ courseId: string }>();
 const emit = defineEmits<{ close: []; signed: [] }>();
 const auth = ref(false);
+const noAuth = ref(false);
 const image = ref('');
 const status = ref('');
 const error = ref('');
@@ -18,9 +19,14 @@ function isNetworkFailure(err: unknown) {
   return err instanceof TypeError || name === 'AbortError' || name === 'TimeoutError' || name === 'NetworkError';
 }
 
+function toggleNoAuth() {
+  noAuth.value = !noAuth.value;
+  auth.value = false;
+}
+
 watch(
-  [auth, attempt, () => props.courseId],
-  ([authorize, , id], _, onCleanup) => {
+  [auth, noAuth, attempt, () => props.courseId],
+  ([authorize, auto, , id], _, onCleanup) => {
     let stopped = false;
     let running = false;
     let finished = false;
@@ -46,6 +52,7 @@ watch(
     let authCode = '';
     let lastStatus: string | undefined;
     let restarts = 0;
+    let autoTried = false;
 
     function schedule() {
       if (stopped || finished || failed || document.hidden) return;
@@ -88,7 +95,23 @@ watch(
       if (stopped || running || finished || failed || document.hidden) return;
       running = true;
       try {
-        if (!authorize) {
+        if (auto) {
+          if (!autoTried) {
+            autoTried = true;
+            submitting.value = true;
+            try {
+              const sign = await api.classroom.autoSign(id);
+              if (stopped) return;
+              if (!sign.ok) throw new Error(sign.message || '签到失败');
+              status.value = sign.message || (sign.already_signed ? '该课程已签到' : '签到成功');
+              finished = true;
+              closeTimer = setTimeout(() => emit('close'), 5000);
+              emit('signed');
+            } finally {
+              submitting.value = false;
+            }
+          }
+        } else if (!authorize) {
           const payload = await api.classroom.signinQr(id);
           if (stopped) return;
           const qr = await QRCode.toDataURL(payload.qr_url, { width: 220, margin: 1 });
@@ -116,10 +139,10 @@ watch(
             }
           }
         }
-        if (!stopped) schedule();
+        if (!stopped && !auto) schedule();
       } catch (err) {
         if (stopped) return;
-        if (isNetworkFailure(err)) {
+        if (!auto && isNetworkFailure(err)) {
           error.value = '';
           if (authorize) {
             status.value = key ? '网络连接中断，恢复后自动继续签到…' : '网络连接中断，正在重新获取授权二维码…';
@@ -130,7 +153,12 @@ watch(
         } else {
           failed = true;
           image.value = status.value = '';
-          error.value = err instanceof Error ? err.message : '获取签到状态失败';
+          error.value =
+            auto && isNetworkFailure(err)
+              ? '网络连接中断，请重试'
+              : err instanceof Error
+                ? err.message
+                : '获取签到状态失败';
         }
       } finally {
         running = false;
@@ -153,12 +181,17 @@ watch(
       :alt="auth ? '企业微信授权二维码' : '课堂签到二维码'"
       class="mx-auto size-48 max-w-full object-contain rounded-lg border-8 border-white bg-white"
     />
-    <p v-else class="py-12">正在生成二维码…</p>
-    <p v-if="!error" class="mt-3" role="status">
+    <p v-else class="py-12">{{ noAuth ? status || '正在免授权签到…' : '正在生成二维码…' }}</p>
+    <p v-if="!error && !noAuth" class="mt-3" role="status">
       {{ auth ? status : status || '请使用“智慧北航”App 扫码，二维码每 2 秒更新，2 分钟后收起' }}
     </p>
-    <Button variant="link" :disabled="submitting" @click="auth = !auth">
-      {{ auth ? '改用课程签到码手动扫码' : '改用授权自动签到' }}
-    </Button>
+    <div class="flex flex-wrap justify-center gap-x-2">
+      <Button variant="link" :disabled="submitting" @click="toggleNoAuth">
+        {{ noAuth ? '改用课程签到码手动扫码' : '免授权签到' }}
+      </Button>
+      <Button v-if="!noAuth" variant="link" :disabled="submitting" @click="auth = !auth">
+        {{ auth ? '改用课程签到码手动扫码' : '改用授权自动签到' }}
+      </Button>
+    </div>
   </div>
 </template>

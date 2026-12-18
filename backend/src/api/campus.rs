@@ -25,6 +25,7 @@ pub fn routes() -> Router<AppRef> {
         .route("/classroom/scan-auth", post(scan_auth_start))
         .route("/classroom/scan-auth/{key}", get(scan_auth_poll))
         .route("/classroom/scan-sign/{id}", post(scan_sign))
+        .route("/classroom/auto-sign/{id}", post(auto_sign))
         .route("/boya/courses", get(boya_courses))
         .route("/boya/sync", post(boya_sync))
         .route("/boya/reserve/{id}", post(boya_reserve))
@@ -114,7 +115,15 @@ async fn scan_sign(
 ) -> ApiResult {
     let date = now_sh().format("%Y%m%d").to_string();
     let _lock = app.lock("classroom").await;
-    let result = classroom::scan_sign(&app, app.net(), &id, &p.code, &date).await?;
+    let result = classroom::scan_sign(&app, app.net(), &id, Some(&p.code), &date).await?;
+    modules::sync_classroom(&app).await?;
+    Ok(Json(json!({ "ok": result.success, "already_signed": result.already_signed, "message": result.message })))
+}
+
+async fn auto_sign(_: Admin, State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
+    let date = now_sh().format("%Y%m%d").to_string();
+    let _lock = app.lock("classroom").await;
+    let result = classroom::auto_sign(&app, app.net(), &id, &date).await?;
     modules::sync_classroom(&app).await?;
     Ok(Json(json!({ "ok": result.success, "already_signed": result.already_signed, "message": result.message })))
 }

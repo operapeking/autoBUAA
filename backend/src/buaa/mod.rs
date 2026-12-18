@@ -1,7 +1,9 @@
 //! Upstream BUAA adapters. Only session/account state is written from here.
 
 pub mod boya;
+pub mod captcha;
 pub mod classroom;
+pub mod ibuaa;
 pub mod sso;
 pub mod td;
 pub mod webvpn;
@@ -63,8 +65,8 @@ impl From<rusqlite::Error> for BuaaError {
 #[serde(rename_all = "snake_case")]
 pub enum Net {
     Direct,
+    #[serde(alias = "vpn_buaa")]
     Webvpn,
-    VpnBuaa,
 }
 
 impl Net {
@@ -72,7 +74,6 @@ impl Net {
         match self {
             Net::Direct => "direct",
             Net::Webvpn => "webvpn",
-            Net::VpnBuaa => "vpn_buaa",
         }
     }
 }
@@ -134,6 +135,7 @@ pub fn clear_state(app: &App, domain: &str) -> Result<()> {
 }
 
 pub fn clear_all_states(app: &App) -> rusqlite::Result<()> {
+    app.ibuaa.clear();
     app.db.conn().execute("DELETE FROM kv WHERE key LIKE 'session:%'", []).map(drop)
 }
 
@@ -163,33 +165,12 @@ impl Jar {
         self.cookies().clone()
     }
 
-    pub fn get(&self, name: &str) -> Option<String> {
-        self.cookies().iter().find(|c| c.name == name).map(|c| c.value.clone())
-    }
-
     fn set(&self, cookie: Cookie, keep: bool) {
         let mut cookies = self.cookies();
         cookies.retain(|c| !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path));
         if keep {
             cookies.push(cookie);
         }
-    }
-
-    /// Scope TWFID to vpn.buaa.edu.cn so every Sangfor WebVPN subdomain receives it.
-    pub fn pin_twfid(&self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        self.cookies().retain(|c| c.name != "TWFID");
-        self.set(
-            Cookie {
-                name: "TWFID".into(),
-                value: value.into(),
-                domain: webvpn::SANGFOR_VPN_HOST.into(),
-                path: "/".into(),
-            },
-            true,
-        );
     }
 }
 
@@ -317,11 +298,6 @@ pub fn http(app: &App, net: Net, follow_redirects: bool) -> Http {
     let state = load_state(app, &format!("sso:{}", net.as_str()));
     if let Ok(cookies) = serde_json::from_value::<Vec<Cookie>>(state) {
         *jar.cookies() = cookies;
-    }
-    if net == Net::VpnBuaa
-        && let Some(twfid) = jar.get("TWFID")
-    {
-        jar.pin_twfid(&twfid);
     }
     Http::new(jar, follow_redirects, 25)
 }

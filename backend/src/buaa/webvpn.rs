@@ -1,10 +1,7 @@
-//! URL translation for BUAA WebVPN (d.buaa.edu.cn) and Sangfor WebVPN (vpn.buaa.edu.cn).
-
-use std::sync::LazyLock;
+//! URL translation for BUAA WebVPN (d.buaa.edu.cn).
 
 use aes::Aes128;
 use aes::cipher::KeyIvInit;
-use regex::Regex;
 use url::Url;
 
 use super::Net;
@@ -12,13 +9,6 @@ use super::Net;
 pub const WEBVPN_GATEWAY: &str = "https://d.buaa.edu.cn";
 pub const WEBVPN_HOST: &str = "d.buaa.edu.cn";
 const WEBVPN_KEY: &[u8; 16] = b"wrdvpnisthebest!";
-pub const SANGFOR_VPN_GATEWAY: &str = "https://vpn.buaa.edu.cn";
-pub const SANGFOR_VPN_HOST: &str = "vpn.buaa.edu.cn";
-const SANGFOR_VPN_SUFFIX: &str = ".vpn.buaa.edu.cn";
-
-static SANGFOR_WEB_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^/(?:safeurl/)?web/\d+/(https?)/\d+/([^/?#]+)(.*)$").unwrap());
-static SANGFOR_PORT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*)-(\d+)-p$").unwrap());
 
 type CfbEnc = cfb_mode::Encryptor<Aes128>;
 type CfbDec = cfb_mode::Decryptor<Aes128>;
@@ -65,67 +55,10 @@ fn to_webvpn_url(url: &str) -> String {
     format!("{WEBVPN_GATEWAY}/{protocol}/{}{}{}", encrypt_host(&host_of(&u)), u.path(), suffix(&u))
 }
 
-fn to_sangfor_url(url: &str) -> String {
-    let Ok(u) = Url::parse(url) else { return url.into() };
-    let host = host_of(&u);
-    if host == SANGFOR_VPN_HOST || host.ends_with(SANGFOR_VPN_SUFFIX) {
-        return url.into();
-    }
-    let mut encoded = host.replace('-', "--").replace('.', "-");
-    if let Some(port) = u.port() {
-        encoded += &format!("-{port}-p");
-    }
-    if u.scheme() == "https" {
-        encoded += "-s";
-    }
-    format!("https://{encoded}{SANGFOR_VPN_SUFFIX}{}{}", u.path(), suffix(&u))
-}
-
-fn from_sangfor_url(u: &Url, url: &str) -> String {
-    let host = host_of(u);
-    if host == SANGFOR_VPN_HOST {
-        return match SANGFOR_WEB_PATH.captures(u.path()) {
-            Some(m) => format!("{}://{}{}{}", m[1].to_lowercase(), &m[2], &m[3], suffix(u)),
-            None => url.into(),
-        };
-    }
-    let mut label = host.strip_suffix(SANGFOR_VPN_SUFFIX).unwrap_or(&host).to_owned();
-    let scheme = match label.strip_suffix("-s") {
-        Some(rest) => {
-            label = rest.into();
-            "https"
-        }
-        None => "http",
-    };
-    let mut port = String::new();
-    if let Some(m) = SANGFOR_PORT_SUFFIX.captures(&label.clone()) {
-        label = m[1].into();
-        port = format!(":{}", &m[2]);
-    }
-    // "--" encodes "-", a single "-" encodes ".".
-    let mut original = String::new();
-    let mut chars = label.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '-' {
-            original.push(c);
-        } else if chars.peek() == Some(&'-') {
-            chars.next();
-            original.push('-');
-        } else {
-            original.push('.');
-        }
-    }
-    format!("{scheme}://{original}{port}{}{}", u.path(), suffix(u))
-}
-
 /// Unwrap a WebVPN URL back to the direct upstream URL (unchanged if not proxied).
 pub fn from_webvpn_url(url: &str) -> String {
     let Ok(u) = Url::parse(url) else { return url.into() };
-    let host = host_of(&u);
-    if host == SANGFOR_VPN_HOST || host.ends_with(SANGFOR_VPN_SUFFIX) {
-        return from_sangfor_url(&u, url);
-    }
-    if host != WEBVPN_HOST {
+    if host_of(&u) != WEBVPN_HOST {
         return url.into();
     }
     let mut parts = u.path().trim_start_matches('/').splitn(3, '/');
@@ -145,17 +78,12 @@ pub fn from_webvpn_url(url: &str) -> String {
 pub fn is_vpn_gateway_url(url: &str) -> bool {
     let Ok(u) = Url::parse(url) else { return false };
     let path = u.path();
-    match host_of(&u).as_str() {
-        SANGFOR_VPN_HOST => !SANGFOR_WEB_PATH.is_match(path),
-        WEBVPN_HOST => path == "/" || path.starts_with("/login") || path.starts_with("/wengine-vpn"),
-        _ => false,
-    }
+    host_of(&u) == WEBVPN_HOST && (path == "/" || path.starts_with("/login") || path.starts_with("/wengine-vpn"))
 }
 
 pub fn route_url(url: &str, net: Net) -> String {
     match net {
         Net::Webvpn => to_webvpn_url(url),
-        Net::VpnBuaa => to_sangfor_url(url),
         Net::Direct => url.into(),
     }
 }
@@ -175,14 +103,14 @@ mod tests {
             "https://d.buaa.edu.cn/https-8347/77726476706e69737468656265737421f9f44d9d342326526b0988e29d51367ba018/app/x.action?a=1"
         );
         assert_eq!(from_webvpn_url(&webvpn), direct);
-        let sangfor = route_url(direct, Net::VpnBuaa);
-        assert_eq!(sangfor, "https://iclass-buaa-edu-cn-8347-p-s.vpn.buaa.edu.cn/app/x.action?a=1");
-        assert_eq!(from_webvpn_url(&sangfor), direct);
-        assert_eq!(
-            from_webvpn_url("https://vpn.buaa.edu.cn/web/1/https/0/my--host.buaa.edu.cn/p?q=1"),
-            "https://my--host.buaa.edu.cn/p?q=1"
-        );
         assert!(is_vpn_gateway_url("https://d.buaa.edu.cn/login?x"));
         assert!(!is_vpn_gateway_url(&webvpn));
+    }
+
+    #[test]
+    fn legacy_vpn_buaa_setting_reads_as_webvpn() {
+        assert_eq!(serde_json::from_str::<Net>(r#""vpn_buaa""#).unwrap(), Net::Webvpn);
+        assert_eq!(serde_json::to_string(&Net::Webvpn).unwrap(), r#""webvpn""#);
+        assert!(!is_vpn_gateway_url("https://vpn.buaa.edu.cn/portal/"));
     }
 }

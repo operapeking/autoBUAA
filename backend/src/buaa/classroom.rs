@@ -13,7 +13,7 @@ use sha2::Sha256;
 
 use super::webvpn::{from_webvpn_url, is_vpn_gateway_url, route_url};
 use super::{BuaaError, Http, Net, Result, clear_state, err, http, load_state, save_state, state_str};
-use super::{looks_like_login_page, sso};
+use super::{ibuaa, looks_like_login_page, sso};
 use crate::App;
 use crate::util::{parse_int, text};
 
@@ -30,6 +30,8 @@ const SCAN_AUTH_APPID: &str = "ww11558f83e7dcb7cb";
 const SCAN_AUTH_AGENTID: &str = "1000191";
 const SECRET_URL: &str = "https://iclass.buaa.edu.cn:8346/app/course/get_sign_secret.action";
 const SUBMIT_URL: &str = "https://iclass.buaa.edu.cn:8346/app/course/stu_scan_sign.action";
+// iClass OAuth client used by the i北航 native session to issue the sign authorization code without a scan.
+const SCAN_OAUTH_URL: &str = "https://open.weixin.qq.com/connect/oauth2/authorize?appid=ww11558f83e7dcb7cb&redirect_uri=https%3A%2F%2Ficlass.buaa.edu.cn%3A8346%2F%3Ftype%3DjumpMyCenter%23%2FMyCenter&response_type=code&scope=snsapi_base&state=STATE&agentid=1000191#wechat_redirect";
 
 static JSONP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^[^(]*\((.*)\)\s*;?\s*$").unwrap());
 
@@ -86,8 +88,7 @@ fn is_allowed_login_hop(url: &str) -> bool {
 
 fn final_url_is_auth(url: &str) -> bool {
     is_vpn_gateway_url(url)
-        || host_port(url)
-            .is_none_or(|(_, host, _)| matches!(host.as_str(), "sso.buaa.edu.cn" | "d.buaa.edu.cn" | "vpn.buaa.edu.cn"))
+        || host_port(url).is_none_or(|(_, host, _)| matches!(host.as_str(), "sso.buaa.edu.cn" | "d.buaa.edu.cn"))
 }
 
 fn extract_login_name(url: &str) -> Option<String> {
@@ -313,10 +314,13 @@ pub async fn poll_scan_auth(key: &str, last_status: Option<&str>) -> Result<(Str
     Ok((text(data.get("status")), code))
 }
 
-async fn fetch_sign_secret(http: &Http, net: Net, code: &str) -> Result<(String, String)> {
+async fn fetch_sign_secret(http: &Http, net: Net, code: &str) -> Result<Option<(String, String)>> {
     let resp = http.get_query(&route_url(SECRET_URL, net), &[("code", code)]).await?;
     if resp.is_redirect() {
         return Err(BuaaError::SessionExpired("扫码签到密钥接口认证失效".into()));
+    }
+    if resp.status == 401 {
+        return Ok(None);
     }
     if resp.status != 200 {
         return err(format!("扫码签到密钥接口失败 (HTTP {})", resp.status));
@@ -335,7 +339,56 @@ async fn fetch_sign_secret(http: &Http, net: Net, code: &str) -> Result<(String,
     if task.is_empty() || secret.is_empty() {
         return err("扫码签到密钥响应缺少 taskid 或 signSecret");
     }
-    Ok((task, secret))
+    Ok(Some((task, secret)))
+}
+
+fn oauth_code_from_callback(callback: &url::Url) -> Option<String> {
+    if callback.scheme() != "https"
+        || callback.host_str() != Some("iclass.buaa.edu.cn")
+        || callback.port() != Some(8346)
+        || !callback.username().is_empty()
+        || callback.password().is_some()
+    {
+        return None;
+    }
+    callback
+        .query_pairs()
+        .find(|(name, value)| name == "code" && !value.trim().is_empty())
+        .map(|(_, value)| value.trim().to_owned())
+}
+
+/// Obtain the iClass OAuth code from the i北航 native session instead of a WeCom QR authorization scan.
+async fn native_auth_code(app: &App) -> Result<String> {
+    let authorization = url::Url::parse(SCAN_OAUTH_URL).map_err(|_| BuaaError::Other("扫码授权地址无效".into()))?;
+    let callback = ibuaa::authorize_url(app, &authorization).await?;
+    oauth_code_from_callback(&callback).ok_or_else(|| BuaaError::Other("i 北航未返回有效的 iClass 授权码".into()))
+}
+
+/// (user_id, session_id, taskid, signSecret); `code` is a WeCom scan auth code, or None for native OAuth.
+async fn sign_material(app: &App, net: Net, code: Option<&str>) -> Result<(String, String, String, String)> {
+    let (user, session) = credential(app, net, false).await?;
+    let client = http(app, net, false);
+    let first = match code {
+        Some(code) => code.trim().to_owned(),
+        None => native_auth_code(app).await?,
+    };
+    if let Some((task, secret)) = fetch_sign_secret(&client, net, &first).await? {
+        return Ok((user, session, task, secret));
+    }
+    clear_state(app, &state_key(net))?;
+    if code.is_some() {
+        return Err(BuaaError::SessionExpired("课堂业务会话已失效，请重新扫码授权".into()));
+    }
+    let (user, session) = credential(app, net, true).await?;
+    let client = http(app, net, false);
+    let code = native_auth_code(app).await?;
+    match fetch_sign_secret(&client, net, &code).await? {
+        Some((task, secret)) => Ok((user, session, task, secret)),
+        None => {
+            clear_state(app, &state_key(net))?;
+            Err(BuaaError::SessionExpired("课堂业务会话已失效，请重新登录后再试".into()))
+        }
+    }
 }
 
 /// Best-effort readback after a sign write; a negative result proves nothing.
@@ -359,10 +412,14 @@ async fn not_done(app: &App, net: Net, id: &str, date: &str) -> Result<SignResul
     }))
 }
 
-/// Complete the WeCom scan-sign server-side with an OAuth code from scan auth.
-pub async fn scan_sign(app: &App, net: Net, id: &str, code: &str, date: &str) -> Result<SignResult> {
-    let code = code.trim();
-    if code.is_empty() {
+/// Sign in without any scan authorization: the iClass OAuth code comes from the i北航 native session.
+pub async fn auto_sign(app: &App, net: Net, id: &str, date: &str) -> Result<SignResult> {
+    scan_sign(app, net, id, None, date).await
+}
+
+/// Complete the WeCom scan-sign server-side with an OAuth code (from WeCom scan auth, or native when None).
+pub async fn scan_sign(app: &App, net: Net, id: &str, code: Option<&str>, date: &str) -> Result<SignResult> {
+    if code.is_some_and(|code| code.trim().is_empty()) {
         return Err(BuaaError::Terminal("缺少企业微信授权码，请重新扫码授权".into()));
     }
     let courses = today_courses(app, net, date).await?;
@@ -373,9 +430,8 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: &str, date: &str) ->
         return Ok(SignResult { success: true, already_signed: true, message: "该课程已签到".into() });
     }
 
-    let (user, session) = credential(app, net, false).await?;
+    let (user, session, task, secret) = sign_material(app, net, code).await?;
     let http = http(app, net, false);
-    let (task, secret) = fetch_sign_secret(&http, net, code).await?;
     let timestamp = fetch_sign_timestamp(app, net).await?.to_string();
     let alphabet: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
     let nonce: String = (0..8).map(|_| *alphabet.choose(&mut rand::rng()).unwrap()).collect();
@@ -433,5 +489,26 @@ pub async fn scan_sign(app: &App, net: Net, id: &str, code: &str, date: &str) ->
         Some(1) => Ok(SignResult::done("课堂签到成功")),
         Some(0) => not_done(app, net, id, date).await,
         _ => unknown(app, net, id, date, "课堂签到响应缺少 stuSignStatus，结果待确认").await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_oauth_callback_requires_iclass_and_code() {
+        let ok = url::Url::parse("https://iclass.buaa.edu.cn:8346/?type=jumpMyCenter&code=abc123#/MyCenter").unwrap();
+        assert_eq!(oauth_code_from_callback(&ok).as_deref(), Some("abc123"));
+        for bad in [
+            "https://iclass.buaa.edu.cn/?code=abc",
+            "http://iclass.buaa.edu.cn:8346/?code=abc",
+            "https://evil.example:8346/?code=abc",
+            "https://iclass.buaa.edu.cn:8346/?type=jumpMyCenter",
+            "https://iclass.buaa.edu.cn:8346/?code=",
+            "https://user@iclass.buaa.edu.cn:8346/?code=abc",
+        ] {
+            assert_eq!(oauth_code_from_callback(&url::Url::parse(bad).unwrap()), None, "{bad}");
+        }
     }
 }

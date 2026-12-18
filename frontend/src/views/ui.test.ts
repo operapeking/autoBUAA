@@ -18,7 +18,7 @@ vi.mock('@/api/client', async (original) => {
       account: { get: vi.fn(), update: vi.fn(), login: vi.fn(), submitCaptcha: vi.fn() },
       network: { get: vi.fn(), set: vi.fn() },
       modules: { list: vi.fn(), update: vi.fn() },
-      classroom: { sync: vi.fn(), courses: vi.fn(), signinQr: vi.fn(), scanAuthStart: vi.fn(), scanAuthPoll: vi.fn(), scanSign: vi.fn() },
+      classroom: { sync: vi.fn(), courses: vi.fn(), signinQr: vi.fn(), scanAuthStart: vi.fn(), scanAuthPoll: vi.fn(), scanSign: vi.fn(), autoSign: vi.fn() },
       boya: { sync: vi.fn(), courses: vi.fn(), drop: vi.fn(), select: vi.fn(), sign: vi.fn(), reserve: vi.fn(), cancelReservation: vi.fn() },
       ygdk: { sync: vi.fn(), overview: vi.fn() },
       td: { overview: vi.fn(), sync: vi.fn() },
@@ -82,6 +82,7 @@ beforeEach(() => {
   vi.mocked(api.classroom.scanAuthStart).mockResolvedValue({ key: 'k-1', qr_png: 'bW9jay1xcg==' });
   vi.mocked(api.classroom.scanAuthPoll).mockResolvedValue({ status: 'QRCODE_SCAN_NEVER', auth_code: null });
   vi.mocked(api.classroom.scanSign).mockResolvedValue({ ok: true, already_signed: false, message: '课堂签到成功' });
+  vi.mocked(api.classroom.autoSign).mockResolvedValue({ ok: true, already_signed: false, message: '课堂签到成功' });
   vi.mocked(QRCode.toDataURL as unknown as () => Promise<string>).mockResolvedValue('data:image/png;base64,mock-qr');
   vi.mocked(api.boya.courses).mockResolvedValue({ courses: [], statistics: {} });
   vi.mocked(api.ygdk.overview).mockResolvedValue({ synced: false, synced_at: null, overview: null });
@@ -138,6 +139,36 @@ describe('轮询与并发', () => {
 });
 
 describe('课堂签到', () => {
+  it('免授权签到直接提交，不请求授权二维码', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
+    const { element } = render(CampusView);
+    await flush();
+    await click(element, '扫码签到');
+    await click(element, '免授权签到');
+    await flush();
+    expect(api.classroom.autoSign).toHaveBeenCalledWith('one');
+    expect(api.classroom.scanAuthStart).not.toHaveBeenCalled();
+    expect(api.classroom.signinQr).toHaveBeenCalledOnce();
+    expect(element.textContent).toContain('课堂签到成功');
+  });
+
+  it('免授权签到失败后可重试', async () => {
+    vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
+    vi.mocked(api.classroom.autoSign)
+      .mockRejectedValueOnce(new Error('尚未到签到时间'))
+      .mockResolvedValueOnce({ ok: true, already_signed: false, message: '课堂签到成功' });
+    const { element } = render(CampusView);
+    await flush();
+    await click(element, '扫码签到');
+    await click(element, '免授权签到');
+    await flush();
+    expect(element.textContent).toContain('尚未到签到时间');
+    await click(element, '重试');
+    await flush();
+    expect(api.classroom.autoSign).toHaveBeenCalledTimes(2);
+    expect(element.textContent).toContain('课堂签到成功');
+  });
+
   it('扫码授权确认后自动提交签到', async () => {
     vi.mocked(api.classroom.courses).mockResolvedValue({ courses: [lesson] });
     const { element } = render(CampusView);

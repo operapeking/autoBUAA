@@ -11,17 +11,20 @@ aes-gcm = "0.11.1"
 argon2 = "0.6.0"
 axum = "0.8.9"
 base64 = "0.23.1"
+cbc = "0.2.1"
 cfb-mode = "0.9.1"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "serde", "std"] }
+cipher = { version = "0.5.2", features = ["block-padding"] }
 cookie = "=0.18.3"
 ecb = { version = "0.2.1", features = ["alloc"] }
+flate2 = "1.1.11"
 hex = "0.4.3"
 hmac = "0.13.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 percent-encoding = "2.3.2"
 rand = "=0.10.4"
 regex = "1.13.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip"] }
-roxmltree = "=0.21.2"
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 scraper = "0.29.0"
@@ -34,7 +37,9 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal"
 tower-http = { version = "0.6", features = ["fs", "catch-panic"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tract-onnx = { version = "=0.23.11", default-features = false }
 url = "2.5.9"
+uuid = { version = "=1.29.3", features = ["v4"] }
 
 [profile.release]
 strip = true

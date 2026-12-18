@@ -53,7 +53,6 @@ export const statusNames: Record<string, string> = {
 export const networkNames: Record<NetworkMode, string> = {
   direct: '校园网直连',
   webvpn: '校外访问（d.buaa.edu.cn）',
-  vpn_buaa: '校外访问（vpn.buaa.edu.cn）',
 };
 export const taskNames: Record<string, string> = {
   'classroom.sync_today': '课堂课表更新',
